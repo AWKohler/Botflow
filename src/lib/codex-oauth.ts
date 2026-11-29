@@ -246,8 +246,10 @@ export async function getFreshCodexCredentials(
     const rescuedNow = await readRescued(userId);
     const latest = newestOf(storedSet, rescuedNow);
     if (rescuedNow && latest === rescuedNow) {
-      // An unsaved rotation: save it now that we hold the lock.
+      // An unsaved rotation: save it now that we hold the lock (if we still
+      // do: the reads above may have been slow).
       if (await signInChanged(userId, generation)) return null;
+      if (!(await stillLocked())) return rescuedNow;
       try {
         await setUserCredentials(userId, {
           codexOAuthAccessToken: rescuedNow.accessToken,
@@ -264,6 +266,10 @@ export async function getFreshCodexCredentials(
     }
     if (!codexNeedsRefresh(latest.expiresAt)) return latest;
     if (!latest.refreshToken) return null;
+    // A refresh token is single-use: send it only while surely still holding
+    // the lock (a slow read above may have outlived it, and someone else may
+    // have spent this token since).
+    if (!(await stillLocked())) return latest;
     return refreshLocked(latest, userId, generation, stillLocked);
   });
   // No refresh without the lock: hand back what we have (it may still work,

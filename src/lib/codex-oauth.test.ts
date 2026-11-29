@@ -402,6 +402,34 @@ describe("sign-in changes and refreshes take turns", () => {
     expect(await redis.get("codex-refresh-lock:u-rel")).toBeNull();
   });
 
+  test("a refresh whose reads outlived its lock never sends the refresh token", async () => {
+    const { redis } = await import("@/lib/redis");
+    await createUser({ id: "u-slowread" });
+    await setUserCredentials("u-slowread", EXPIRED);
+    const calls = vi.fn();
+    server.use(http.post(TOKEN_URL, () => { calls(); return HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 864000 }); }));
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+    const realGet = redis.get.bind(redis);
+    const get = vi.spyOn(redis, "get").mockImplementation(async (k: string) => {
+      // The rescue-copy read stalls past the lease; someone else takes the lock.
+      if (k.startsWith("codex-rotated:")) {
+        offset += 60_000;
+        await redis.set("codex-refresh-lock:u-slowread", "someone-else");
+      }
+      return realGet(k);
+    });
+    try {
+      expect((await getFreshCodexCredentials(EXPIRED, "u-slowread"))?.accessToken).toBe("a1");
+    } finally {
+      get.mockRestore();
+      now.mockRestore();
+    }
+    expect(calls).not.toHaveBeenCalled();
+    await redis.del("codex-refresh-lock:u-slowread");
+  });
+
   test("a refresh that lost its lock saves nothing, and keeps the pair for the next request", async () => {
     const { redis } = await import("@/lib/redis");
     await createUser({ id: "u-lost" });
