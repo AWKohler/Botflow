@@ -38,7 +38,7 @@
 import { CHECKPOINT_LIB_SOURCE } from "../checkpoints/script";
 import { STEER_LIB_SOURCE } from "../steer-script";
 
-export const CODEX_SCRIPTS_VERSION = "2";
+export const CODEX_SCRIPTS_VERSION = "3";
 
 export const CODEX_BRIDGE_SOURCE = `#!/usr/bin/env node
 /* eslint-disable */
@@ -48,7 +48,7 @@ export const CODEX_BRIDGE_SOURCE = `#!/usr/bin/env node
  */
 import { spawn, execFileSync } from "node:child_process";
 import { readFile, writeFile, access, unlink } from "node:fs/promises";
-import { appendFileSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs";
+import { appendFileSync, writeFileSync, mkdirSync, unlinkSync, readdirSync, readFileSync, existsSync } from "node:fs";
 import { dirname } from "node:path";
 ${CHECKPOINT_LIB_SOURCE}
 ${STEER_LIB_SOURCE}
@@ -109,6 +109,9 @@ const deltas = new Map();
 const steers = new Map();
 // Temporary files to remove on the way out (prompt images).
 const tempFiles = [];
+// Set by a stop or a failure: everything this turn started is killed, not
+// only Codex (see killServer).
+let sweepOnExit = false;
 
 function steerPayload(steer) {
   return { id: steer.id, text: steer.text, ...(steer.userId ? { userId: steer.userId } : {}) };
@@ -134,11 +137,12 @@ function settleSteers() {
 function fail(message, info) {
   if (stopRequested || finished) return;
   finished = true;
+  sweepOnExit = true;
   try { flushDeltas(); } catch {}
   try { settleSteers(); } catch {}
   try { emitTurnSummary(); } catch {}
   emit({ type: "error", error: message, ...(info ? { info } : {}) });
-  killServer();
+  killServer(true);
   notifyTurnFinished().finally(() => process.exit(1));
 }
 
@@ -262,6 +266,18 @@ const overrides = [
   "model_providers.botflow.request_max_retries=2",
   "model_providers.botflow.stream_max_retries=3",
   "check_for_update_on_startup=false",
+  // Commands the agent runs don't see the turn's tokens (the proxy token and
+  // the tool token are only for Codex and the bridge).
+  'shell_environment_policy.exclude=["*TOKEN*", "*_KEY", "*SECRET*", "BOTFLOW_CONFIG_PATH"]',
+  // Not for a Botflow sandbox, and some would call models other than the
+  // turn's (the proxy only allows the turn's model).
+  "features.multi_agent=false",
+  "features.guardian_approval=false",
+  "features.image_generation=false",
+  "features.browser_use=false",
+  "features.browser_use_external=false",
+  "features.in_app_browser=false",
+  "features.computer_use=false",
   "model_reasoning_summary=" + tomlString("auto"),
 ];
 if (provider.headers && typeof provider.headers === "object") {
@@ -287,9 +303,33 @@ if (mcp && mcp.scriptPath) {
 const args = ["app-server"];
 for (const o of overrides) args.push("-c", o);
 
-/** Every process below "root" (Codex starts commands in their own process
- *  groups, so killing its group alone leaves them running). */
-function descendantsOf(root) {
+// Every process this turn's Codex starts inherits this variable (its
+// default environment policy only drops *KEY*, *SECRET* and *TOKEN* names).
+// Codex runs commands in process groups of their own, which a stop that
+// kills Codex first leaves re-parented and out of reach of a process-tree
+// walk; the marker still names them, and only them, when it is time to
+// clean up — a process id seen earlier could belong to something else by then.
+const RUN_MARKER = "BOTFLOW_CODEX_RUN";
+const runId = String(turnId || "turn") + "-" + process.pid + "-" + Math.random().toString(36).slice(2, 10);
+
+/** Live processes carrying this turn's marker (Linux /proc), or, where
+ *  there is no /proc, the processes below "root" right now. */
+function processesOfThisTurn(root) {
+  if (existsSync("/proc/self/environ")) {
+    const needle = RUN_MARKER + "=" + runId + "\\0";
+    const out = [];
+    let entries = [];
+    try { entries = readdirSync("/proc"); } catch { return out; }
+    for (const name of entries) {
+      if (!/^\\d+$/.test(name)) continue;
+      const pid = Number(name);
+      if (pid === process.pid) continue;
+      try {
+        if (readFileSync("/proc/" + name + "/environ", "latin1").includes(needle)) out.push(pid);
+      } catch { /* gone, or not ours */ }
+    }
+    return out;
+  }
   let table;
   try {
     table = execFileSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8", timeout: 5000 });
@@ -312,24 +352,19 @@ function descendantsOf(root) {
   return out;
 }
 
-// Everything ever seen running under Codex. A stop can kill Codex before the
-// bridge (the stop script signals the bridge's children first), and its
-// commands, in their own process groups, are then re-parented away from it;
-// this list still names them.
-const knownDescendants = new Set();
-function noteDescendants() {
-  if (!server || server.killed || !server.pid) return;
-  for (const pid of descendantsOf(server.pid)) knownDescendants.add(pid);
-}
-
-function killServer() {
+/**
+ * End Codex. A normal finish leaves whatever the agent deliberately started
+ * in the background (a dev server) running, like the other agents; a stop or
+ * a failure ("sweep") also ends every process this turn started.
+ */
+function killServer(sweep) {
   if (!server) return;
-  if (!server.killed && server.pid) noteDescendants();
+  const doomed = sweep && server.pid ? processesOfThisTurn(server.pid) : [];
   try { process.kill(-server.pid, "SIGKILL"); } catch { try { server.kill("SIGKILL"); } catch {} }
-  for (const pid of knownDescendants) { try { process.kill(pid, "SIGKILL"); } catch {} }
+  for (const pid of doomed) { try { process.kill(pid, "SIGKILL"); } catch {} }
 }
 process.on("exit", () => {
-  killServer();
+  killServer(sweepOnExit);
   for (const file of tempFiles) { try { unlinkSync(file); } catch {} }
 });
 
@@ -339,14 +374,12 @@ try {
 } catch {}
 server = spawn(codexBin, args, {
   cwd,
-  env: { ...process.env, ...(codexHome ? { CODEX_HOME: codexHome } : {}), BOTFLOW_LLM_TOKEN: provider.token },
+  env: { ...process.env, ...(codexHome ? { CODEX_HOME: codexHome } : {}), BOTFLOW_LLM_TOKEN: provider.token, [RUN_MARKER]: runId },
   stdio: ["pipe", "pipe", "pipe"],
   detached: true,
 });
 server.stderr.on("data", (d) => { stderrTail = (stderrTail + d.toString()).slice(-3000); });
 server.on("error", (err) => fail("Codex failed to start: " + (err && err.message ? err.message : String(err))));
-const descendantPoll = setInterval(noteDescendants, 2000);
-descendantPoll.unref();
 server.on("exit", (code, signal) => {
   const report = () => {
     if (!finished && !stopRequested) fail("Codex exited unexpectedly (" + (signal || code) + "). " + stderrTail.slice(-1200));
@@ -543,7 +576,9 @@ function finish(aborted) {
   settleSteers();
   emitTurnSummary();
   emit({ type: "end_turn", ...(aborted ? { aborted: true } : {}) });
-  killServer();
+  // A user abort is a stop: end what the turn started.
+  if (aborted) sweepOnExit = true;
+  killServer(sweepOnExit);
   notifyTurnFinished().finally(() => process.exit(0));
 }
 
@@ -555,12 +590,13 @@ function interrupt() {
 process.on("SIGTERM", () => {
   if (stopRequested || finished) return;
   stopRequested = true;
+  sweepOnExit = true;
   try { interrupt(); } catch {}
   try { flushDeltas(); } catch {}
   try { settleSteers(); } catch {}
   try { emitTurnSummary(true); } catch {}
   try { emit({ type: "error", error: "Turn stopped (superseded by a new turn or stopped by the user)." }); } catch {}
-  setTimeout(() => { killServer(); process.exit(1); }, 1000);
+  setTimeout(() => { killServer(true); process.exit(1); }, 1000);
   notifyTurnFinished();
 });
 

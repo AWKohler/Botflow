@@ -167,6 +167,7 @@ describe("install", () => {
     expect(script).toContain('tmp=/h/.botflow/codex/.install-$$');
     expect(script).toContain(`mv -T "$tmp" /h/.botflow/codex/v-${CODEX_VERSION}-mcp1.29.0`);
     // Only its own temporary directory is ever removed.
-    expect(script.match(/rm -rf [^ ]+/g)).toEqual(['rm -rf "$tmp"', 'rm -rf "$tmp"']);
+    expect(new Set(script.match(/rm -rf [^ ']+/g))).toEqual(new Set(['rm -rf "$tmp"']));
+    expect(script).toContain(`trap 'rm -rf "$tmp"' EXIT`);
   });
 });

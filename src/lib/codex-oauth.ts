@@ -97,7 +97,7 @@ async function refreshCodexOAuthToken(
   };
   // The old pair is dead from here on: the new one must not be lost. Keep a
   // short-lived copy first (read before any other refresh), then save it.
-  await redis.setex(rescueKey(userId), RESCUE_TTL_SECONDS, JSON.stringify(fresh)).catch(() => {});
+  await keepRescued(userId, fresh);
   let saved = false;
   for (let attempt = 0; attempt < 3 && !saved; attempt++) {
     try {
@@ -116,9 +116,17 @@ async function refreshCodexOAuthToken(
   return { kind: "refreshed", creds: fresh };
 }
 
-/** A refreshed set that could not be saved yet (see refreshCodexOAuthToken). */
-const RESCUE_TTL_SECONDS = 60 * 60;
+/** A refreshed set that could not be saved yet (see refreshCodexOAuthToken).
+ *  Kept as long as its refresh token can be used (until saved, or the user
+ *  disconnects or signs in again). */
 const rescueKey = (userId: string) => `codex-rotated:${userId}`;
+
+async function keepRescued(userId: string, fresh: FreshCodexCreds): Promise<void> {
+  const day = 24 * 60 * 60;
+  const untilExpiry = fresh.expiresAt ? Math.ceil((fresh.expiresAt - Date.now()) / 1000) + day : 30 * day;
+  const ttl = Math.min(Math.max(untilExpiry, 60 * 60), 30 * day);
+  await redis.setex(rescueKey(userId), ttl, JSON.stringify(fresh)).catch(() => {});
+}
 
 async function readRescued(userId: string): Promise<FreshCodexCreds | null> {
   const raw = await redis.get<string | FreshCodexCreds>(rescueKey(userId)).catch(() => null);
@@ -165,8 +173,7 @@ export async function getFreshCodexCredentials(
     expiresAt: creds.codexOAuthExpiresAt,
   };
   if (!codexNeedsRefresh(creds.codexOAuthExpiresAt)) return current;
-  const rescued = await readRescued(userId);
-  if (rescued && !codexNeedsRefresh(rescued.expiresAt)) return rescued;
+  // (An unsaved rotation, if any, is used and saved under the lock below.)
 
   const outcome = await withRefreshLock(userId, async () => {
     // Whatever we were handed may be stale: read again now that we hold the lock.
@@ -178,10 +185,29 @@ export async function getFreshCodexCredentials(
       return current; // can't see the latest: don't refresh blind
     }
     if (!stored.codexOAuthAccessToken) return null; // disconnected meanwhile
-    const latest = newestOf(
-      { accessToken: stored.codexOAuthAccessToken, refreshToken: stored.codexOAuthRefreshToken, expiresAt: stored.codexOAuthExpiresAt },
-      await readRescued(userId),
-    );
+    const storedSet: FreshCodexCreds = {
+      accessToken: stored.codexOAuthAccessToken,
+      refreshToken: stored.codexOAuthRefreshToken,
+      expiresAt: stored.codexOAuthExpiresAt,
+    };
+    const rescuedNow = await readRescued(userId);
+    const latest = newestOf(storedSet, rescuedNow);
+    if (rescuedNow && latest === rescuedNow) {
+      // An unsaved rotation: save it now that we hold the lock.
+      try {
+        await setUserCredentials(userId, {
+          codexOAuthAccessToken: rescuedNow.accessToken,
+          codexOAuthRefreshToken: rescuedNow.refreshToken,
+          codexOAuthExpiresAt: rescuedNow.expiresAt,
+        });
+        await redis.del(rescueKey(userId)).catch(() => {});
+      } catch {
+        // Still unsaved: the copy stays.
+      }
+    } else if (rescuedNow) {
+      // The store has caught up (or moved past it).
+      await redis.del(rescueKey(userId)).catch(() => {});
+    }
     if (!codexNeedsRefresh(latest.expiresAt)) return latest;
     if (!latest.refreshToken) return null;
     return refreshLocked(latest, userId);

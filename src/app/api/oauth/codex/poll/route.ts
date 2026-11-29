@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { auth } from '@/lib/auth/server';
 import { setUserCredentials } from '@/lib/user-credentials';
+import { clearRescuedCodexCredentials } from '@/lib/codex-oauth';
 import { enforce, identifierFor } from '@/lib/rate-limit';
 
 export const dynamic = 'force-dynamic';
@@ -100,6 +101,8 @@ export async function POST(req: NextRequest) {
       codexOAuthExpiresAt: expiresAt,
       codexOAuthAccountId: accountId,
     });
+    // A fresh sign-in replaces any unsaved rotation of the old one.
+    await clearRescuedCodexCredentials(userId);
 
     return NextResponse.json({ status: 'success' });
   } catch (e) {

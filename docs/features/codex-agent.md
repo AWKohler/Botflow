@@ -36,10 +36,11 @@ projects (and workspaces) use a ChatGPT plan. The old path — OpenCode with
 real Codex tokens in its `auth.json`, turned off on shared projects — is
 gone; `secureProjectForSharing` still purges any such file left behind.
 
-As with every agent, the bfap_ token itself is readable by anyone who can run
-commands in the sandbox while the turn runs (it is in the agent's
-environment; the bridge deletes its config file as soon as it has read it).
-What bounds a copy:
+As with every agent, the turn's tokens can be read by anyone able to inspect
+processes in the sandbox while the turn runs (they are in Codex's
+environment and command line). The agent's own commands don't inherit them
+(`shell_environment_policy.exclude`), and the bridge deletes its config file
+as soon as it has read it, but what actually bounds a copy is this:
 
 - it is revoked when the turn ends (the bridge's turn-finished notify, sent
   after Codex has exited), or by the next turn or Stop;
@@ -51,13 +52,15 @@ What bounds a copy:
 ChatGPT token refresh happens only in the proxy, one per user at a time,
 always decided on the credentials as stored once the lock is held (a refresh
 token is single-use; resending a used one can revoke the sign-in). A
-refreshed pair is kept in Redis until it has been saved, so a failed save
-doesn't lose it. A dead sign-in is caught before the turn starts
+refreshed pair that can't be saved is kept in Redis for as long as it is
+usable and saved by the next request that holds the lock; signing in again
+or disconnecting drops it. A dead sign-in is caught before the turn starts
 (`codex_reconnect`).
 
 Old sandboxes may still hold real tokens from the OpenCode path: the first
-Codex turn in one adopts that pair if it is newer than the stored one (in a
-never-shared project, under the sandbox credential lock) and deletes it.
+Codex turn in a project deletes them. Nothing is adopted from the file
+(anything in the sandbox can write it); a rotation the old path never saved
+costs one reconnect.
 
 ## Protocol notes (codex-cli 0.172, pinned)
 
@@ -80,8 +83,19 @@ marked experimental, so the version is pinned (`CODEX_VERSION`, override with
   the running turn; it shows up as a `userMessage` item whose `clientId` is
   ours, which is where the steer is placed.
 - `turn/interrupt` stops the turn (`turn/completed` with status
-  `interrupted`). Codex starts commands in their own process groups, so the
-  bridge kills every descendant of the server when it exits.
+  `interrupted`). Codex starts commands in their own process groups, which
+  a stop that kills Codex first (the shared stop script signals the bridge's
+  children before the bridge) leaves re-parented. So Codex runs with a
+  per-turn marker variable that every command inherits, and on a stop or a
+  failure the bridge kills every live process carrying it (Linux `/proc`;
+  verified in a container with the production stop script and a command
+  started 0.3s before the stop). A normal finish only ends Codex itself, so a
+  dev server the agent started in the background keeps running, as with the
+  other agents.
+- Features that don't belong in a Botflow sandbox or could call other models
+  are switched off on the command line (multi-agent, the guardian reviewer,
+  image generation, browser and computer use): the proxy only allows the
+  turn's model.
 - `turn/completed` with status `failed` carries `codexErrorInfo`
   (`usageLimitExceeded`, `unauthorized`, `contextWindowExceeded`, or an
   object with `httpStatusCode`), classified in `failureFromCodexError`.

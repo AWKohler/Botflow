@@ -37,9 +37,10 @@ const KEY_PREFIX = "llm-proxy:token:";
 // keeps working indefinitely while abandoned tokens die 30 minutes after
 // their last use.
 const TTL_SECONDS = 60 * 30;
-// Hard cap, so a token copied out of a sandbox can't be kept alive by use
-// (no turn runs anywhere near this long; the bridges' watchdogs end theirs
-// within an hour).
+// Hard cap, so a token copied out of a sandbox can't be kept alive by use.
+// The Codex and OpenCode bridges end their turns within an hour (watchdogs);
+// Claude Code has no watchdog, and a Claude Code turn running past this
+// would lose model access.
 const MAX_LIFETIME_MS = 6 * 60 * 60 * 1000;
 
 /** Distinctive prefix: greppable in logs, never mistakable for a real key. */

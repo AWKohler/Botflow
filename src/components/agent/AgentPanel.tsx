@@ -493,7 +493,7 @@ function AgentThreadPanel({
   // platform default — otherwise the meter reads "227k / 200k" on a turn
   // that's perfectly within budget. Display only; billing is server-side.
   const maxTokens =
-    claudeCodeUsage?.contextWindow && claudeCodeUsage.contextWindow > 0
+    derivedBackend.backend === 'codex' && claudeCodeUsage?.contextWindow && claudeCodeUsage.contextWindow > 0
       ? claudeCodeUsage.contextWindow
       : effectiveContextTokens(model, derivedBackend.backend === 'claude-code');
 

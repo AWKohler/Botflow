@@ -53,6 +53,16 @@ export async function POST(req: Request) {
   const blocked = await enforce(identifierFor(binding.userId, req), "toolCallback");
   if (blocked) return blocked;
 
+  // The bridge sends this once, after its agent has exited: the turn's
+  // credentials are done. Revoke them first, so a timeout in the work below
+  // (the queue drain can start a whole turn) can't leave them alive and a
+  // copy taken from a shared sandbox stops working with the turn.
+  const finishing = await getTurnRecord(projectId, threadId).catch(() => null);
+  if (finishing?.turnId === turnId && finishing.llmProxyToken) {
+    await revokeLlmProxyToken(finishing.llmProxyToken).catch(() => {});
+  }
+  await revokeToolToken(match[1]).catch(() => {});
+
   const thread = await getThread(projectId, threadId);
   if (!thread) {
     // Thread deleted while its agent was finishing — nothing to save into.
@@ -135,12 +145,5 @@ export async function POST(req: Request) {
   });
 
   await notified;
-  // The bridge sends this once, after its agent has exited: the turn's
-  // credentials are done. Revoke them now rather than leaving them to the
-  // next turn or the TTL (a copy taken from a shared sandbox stops working).
-  if (record?.turnId === turnId && record.llmProxyToken) {
-    await revokeLlmProxyToken(record.llmProxyToken).catch(() => {});
-  }
-  await revokeToolToken(match[1]).catch(() => {});
   return NextResponse.json({ ok: true, saved: Boolean(message), drain });
 }

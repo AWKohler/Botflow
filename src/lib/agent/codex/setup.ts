@@ -105,6 +105,8 @@ export function buildCodexInstallScript(paths: Pick<CodexSandboxPaths, "dir" | "
     `mkdir -p ${paths.dir} ${paths.codexHome}`,
     `if ${ready}; then exit 0; fi`,
     `tmp=${paths.dir}/.install-$$`,
+    // A failed install leaves nothing behind (the package is large).
+    `trap 'rm -rf "$tmp"' EXIT`,
     `rm -rf "$tmp" && mkdir -p "$tmp" && cd "$tmp"`,
     `printf '%s\\n' '{"name":"botflow-codex","version":"1.0.0","private":true,"type":"module"}' > package.json`,
     `npm install --no-audit --no-fund --silent @openai/codex@${CODEX_VERSION} @modelcontextprotocol/sdk@${MCP_SDK_VERSION}`,

@@ -19,10 +19,10 @@ import {
   type UIMessageChunk,
 } from "ai";
 
-import { getUserCredentials, setUserCredentials } from "@/lib/user-credentials";
-import { getFreshCodexCredentials, shouldAdoptSandboxCodexAuth } from "@/lib/codex-oauth";
-import { personalSandboxCredentialsAllowed, withPersonalSandboxCredential } from "@/lib/sandbox-credentials";
-import { readOpenCodeAuth, removeLegacyOpenCodeCodexAuth } from "@/lib/agent/opencode/setup";
+import { getUserCredentials } from "@/lib/user-credentials";
+import { getFreshCodexCredentials } from "@/lib/codex-oauth";
+import { removeLegacyOpenCodeCodexAuth } from "@/lib/agent/opencode/setup";
+import { redis } from "@/lib/redis";
 import { getOrCreatePersistentSandbox } from "@/lib/vercel-sandbox";
 import { MODEL_CONFIGS } from "@/lib/agent/models";
 import { getUserTier } from "@/lib/tier";
@@ -104,12 +104,7 @@ export async function startCodexTurn(ctx: TurnStartContext): Promise<TurnStartRe
     codexOAuthExpiresAt: creds.codexOAuthExpiresAt,
   };
   if (!(await getFreshCodexCredentials(signIn, userId))) {
-    // Before giving up: a newer pair may be left in this sandbox from the
-    // old OpenCode path (a rotation its route never saved).
-    await retireLegacyCodexAuth(projectId, userId, project, signIn).catch(() => {});
-    if (!(await getFreshCodexCredentials(await getUserCredentials(userId), userId))) {
-      return { ok: false, response: agentUnavailableResponse("codex_reconnect") };
-    }
+    return { ok: false, response: agentUnavailableResponse("codex_reconnect") };
   }
 
   const userPrompt = extractCurrentUserText(messages);
@@ -159,8 +154,8 @@ export async function startCodexTurn(ctx: TurnStartContext): Promise<TurnStartRe
     }
     await writeCodexScripts(projectId);
     // No real ChatGPT token stays in a sandbox from the old OpenCode path.
-    await retireLegacyCodexAuth(projectId, userId, project, signIn).catch((err) =>
-      console.warn("[codex] could not retire a legacy ChatGPT sign-in:", err),
+    await retireLegacyCodexAuth(projectId).catch((err) =>
+      console.warn("[codex] could not remove a legacy ChatGPT sign-in:", err),
     );
 
     const usesConvex = project.backendType === "platform" || project.backendType === "user";
@@ -365,36 +360,14 @@ export async function startCodexTurn(ctx: TurnStartContext): Promise<TurnStartRe
 
 /**
  * The OpenCode path used to keep real ChatGPT tokens in the sandbox's
- * OpenCode auth file. On a Codex turn: adopt such a pair when it is newer
- * than the stored one (a rotation its route never saved; only in a project
- * that has never been shared, and under the sandbox credential lock), then
- * delete it, so nothing personal stays in the sandbox.
+ * OpenCode auth file. Delete them, once per project. Nothing is adopted from
+ * the file: anything in the sandbox can write it, so it is never trusted
+ * with a credential (a rotation the old path never saved costs one
+ * reconnect).
  */
-async function retireLegacyCodexAuth(
-  projectId: string,
-  userId: string,
-  project: Parameters<typeof personalSandboxCredentialsAllowed>[0],
-  stored: { codexOAuthRefreshToken: string | null; codexOAuthExpiresAt: number | null },
-): Promise<void> {
-  if (personalSandboxCredentialsAllowed(project)) {
-    const read = await withPersonalSandboxCredential(
-      projectId,
-      async () => (await readOpenCodeAuth(projectId))?.openai as
-        | { type?: string; access?: string; refresh?: string; expires?: number }
-        | undefined,
-      { mode: "read" },
-    ).catch(() => null);
-    const openai = read && read.ok ? read.value : undefined;
-    if (
-      openai?.type === "oauth" &&
-      shouldAdoptSandboxCodexAuth(openai, { refreshToken: stored.codexOAuthRefreshToken, expiresAt: stored.codexOAuthExpiresAt })
-    ) {
-      await setUserCredentials(userId, {
-        codexOAuthAccessToken: openai.access,
-        codexOAuthRefreshToken: openai.refresh,
-        codexOAuthExpiresAt: openai.expires ?? null,
-      });
-    }
-  }
+async function retireLegacyCodexAuth(projectId: string): Promise<void> {
+  const key = `codex:legacy-auth-retired:${projectId}`;
+  if (await redis.get(key).catch(() => null)) return;
   await removeLegacyOpenCodeCodexAuth(projectId);
+  await redis.setex(key, 60 * 60 * 24 * 180, "1").catch(() => {});
 }

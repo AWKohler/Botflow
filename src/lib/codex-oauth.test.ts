@@ -240,3 +240,31 @@ describe("chatgptAccountId", () => {
     expect(chatgptAccountId("not-a-jwt")).toBeNull();
   });
 });
+
+describe("an unsaved rotation", () => {
+  test("is saved once the store works again, and the copy is dropped", async () => {
+    await createUser({ id: "u-recover" });
+    await setUserCredentials("u-recover", EXPIRED);
+    const called = mockRefreshOnce();
+    saves.failing = true;
+    await getFreshCodexCredentials(EXPIRED, "u-recover");
+    saves.failing = false;
+    // Later, the stored token is (again) near expiry; under the lock the
+    // rescued pair is newer, so it is saved instead of refreshing r1 again.
+    const out = await getFreshCodexCredentials(await getUserCredentials("u-recover"), "u-recover");
+    expect(out).toMatchObject({ accessToken: "a2", refreshToken: "r2" });
+    expect(called).toHaveBeenCalledTimes(1);
+    expect((await getUserCredentials("u-recover")).codexOAuthRefreshToken).toBe("r2");
+  });
+
+  function mockRefreshOnce() {
+    const called = vi.fn();
+    server.use(
+      http.post(TOKEN_URL, async () => {
+        called();
+        return HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 864000 });
+      }),
+    );
+    return called;
+  }
+});
