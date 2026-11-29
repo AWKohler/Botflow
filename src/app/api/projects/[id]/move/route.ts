@@ -20,7 +20,13 @@ import {
   SandboxCredentialWriteInProgress,
   secureProjectForSharing,
 } from '@/lib/sandbox-credentials';
-import { DEFAULT_WORKSPACE_ID, checkMoveTarget, workspaceSwitchColumnsFromRow } from '@/lib/workspaces';
+import {
+  DEFAULT_WORKSPACE_ID,
+  SWITCHES_OFF,
+  checkMoveTarget,
+  resyncWorkspaceSwitches,
+  workspaceSwitchColumnsFromRow,
+} from '@/lib/workspaces';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -83,7 +89,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
             sharedAt: sql`coalesce(${projects.sharedAt}, (select w.shared_at from ${workspaces} w where w.id = ${target.id}))`,
             ...workspaceSwitchColumnsFromRow(target.id),
           }
-        : {}),
+        : // Leaving a workspace: its permissions don't stay behind.
+          SWITCHES_OFF),
     })
     .where(
       and(
@@ -96,6 +103,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     )
     .returning({ id: projects.id, workspaceId: projects.workspaceId });
   if (!moved) return NextResponse.json({ error: 'That workspace no longer exists.' }, { status: 409 });
+  if (target) await resyncWorkspaceSwitches(id);
 
   return NextResponse.json({ ok: true, workspaceId: moved.workspaceId ?? DEFAULT_WORKSPACE_ID, stoppedAgents });
 }

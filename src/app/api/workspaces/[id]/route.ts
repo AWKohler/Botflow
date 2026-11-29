@@ -12,6 +12,7 @@ import { auth } from '@/lib/auth/server';
 import { getDb } from '@/db';
 import { projects, workspaces } from '@/db/schema';
 import {
+  SWITCHES_OFF,
   getWorkspaceAccess,
   normalizeWorkspaceName,
   workspaceProjectIds,
@@ -64,6 +65,10 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
   if (!access || access.role !== 'owner') return NextResponse.json({ error: 'Not found' }, { status: 404 });
 
   const moved = (await workspaceProjectIds(id)).length;
-  await getDb().delete(workspaces).where(eq(workspaces.id, id));
+  const db = getDb();
+  // Its projects go back to Default without the workspace's permissions
+  // (the FK would only clear workspace_id).
+  await db.update(projects).set({ workspaceId: null, ...SWITCHES_OFF, updatedAt: new Date() }).where(eq(projects.workspaceId, id));
+  await db.delete(workspaces).where(eq(workspaces.id, id));
   return NextResponse.json({ ok: true, movedToDefault: moved });
 }

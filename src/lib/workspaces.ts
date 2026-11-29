@@ -136,9 +136,9 @@ export function workspaceSwitchColumns(
 }
 
 /** Same, read from the workspace row inside the statement that writes the
- *  project (so a concurrent switch change can't be overwritten with stale
- *  values). */
-export function workspaceSwitchColumnsFromRow(workspaceId: string) {
+ *  project. `workspaceId` may be the projects.workspace_id column itself (a
+ *  correlated read, for re-syncing a project from its own workspace). */
+export function workspaceSwitchColumnsFromRow(workspaceId: string | AnyPgColumn) {
   const col = (c: AnyPgColumn) =>
     sql<boolean>`coalesce((select ${c} from ${workspaces} where ${workspaces.id} = ${workspaceId}), false)`;
   return {
@@ -147,6 +147,33 @@ export function workspaceSwitchColumnsFromRow(workspaceId: string) {
     shareOwnerCredits: col(workspaces.shareOwnerCredits),
     shareOwnerOauth: false,
   };
+}
+
+/** A project leaving a workspace (moved to Default, or its workspace
+ *  deleted) doesn't keep the workspace's permissions as its own: every
+ *  switch goes back to off, the safe default; the owner can turn them on
+ *  again from the project's share sheet. */
+export const SWITCHES_OFF = {
+  editorsCanPush: false,
+  editorsManageBackend: false,
+  shareOwnerCredits: false,
+  shareOwnerOauth: false,
+} as const;
+
+/**
+ * Re-copy a project's switches from its workspace, after creating it in one
+ * or moving it into one. The write that put it there read the workspace in
+ * the same statement, but a switch change committing while that write was
+ * still uncommitted could miss the project; a statement that starts after
+ * the write committed either sees the change, or the change's own sweep of
+ * the workspace's projects (which runs after the workspace row commits) sees
+ * this project.
+ */
+export async function resyncWorkspaceSwitches(projectId: string): Promise<void> {
+  await getDb()
+    .update(projects)
+    .set(workspaceSwitchColumnsFromRow(projects.workspaceId))
+    .where(and(eq(projects.id, projectId), sql`${projects.workspaceId} is not null`));
 }
 
 export async function loadWorkspace(workspaceId: string): Promise<Workspace | null> {

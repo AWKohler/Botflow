@@ -1349,11 +1349,7 @@ export default function LandingV2() {
   const isBetaUser = (user?.publicMetadata as { isBeta?: boolean } | undefined)?.isBeta === true;
   const SWIFT_ORANGE = '#f46a13';
   const [prompt, setPrompt] = useState('');
-  const [platform, setPlatform] = useState<ProjectPlatform>('sandboxed-web');
-  // Accent that frames the prompt box for the selected platform: neutral sand
-  // for Web (1px), Swift orange and thicker (2px) when Swift is selected.
-  const promptFrameColor = platform === 'swift' ? SWIFT_ORANGE : 'var(--sand-border)';
-  const promptFrameWidth = platform === 'swift' ? 2 : 1;
+  const [platformChoice, setPlatform] = useState<ProjectPlatform>('sandboxed-web');
   const [model, setModel] = useState<ModelId>(DEFAULT_MODEL_ID);
   const { toast } = useToast();
   const [hasOpenAIKey, setHasOpenAIKey] = useState<boolean | null>(null);
@@ -1370,15 +1366,36 @@ export default function LandingV2() {
   const hasSwiftAccess = ownerCapabilities
     ? ownerCapabilities.swift
     : isSwiftPlatformEnabled() && (isBetaUser || userTier === 'pro' || userTier === 'max');
+  // The platform actually used: Swift only where it's available (e.g. chosen
+  // in a paid owner's workspace, then back in a free user's Default).
+  const platform: ProjectPlatform = platformChoice === 'swift' && !hasSwiftAccess ? 'sandboxed-web' : platformChoice;
+  // Accent that frames the prompt box for the selected platform: neutral sand
+  // for Web (1px), Swift orange and thicker (2px) when Swift is selected.
+  const promptFrameColor = platform === 'swift' ? SWIFT_ORANGE : 'var(--sand-border)';
+  const promptFrameWidth = platform === 'swift' ? 2 : 1;
+
   const [hasConvexOAuth, setHasConvexOAuth] = useState<boolean | null>(null);
   // Until the first settings fetch returns we do not know what is connected,
   // so the hero shows placeholders rather than "Connect …" calls to action
   // that would flip to "… connected" a moment later.
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const connectionsPending = Boolean(isSignedIn) && !settingsLoaded;
-  const [convexBackendType, setConvexBackendType] = useState<'platform' | 'user' | 'none' | 'muhkoo'>(
+  // The user's own backend preference (saved). In someone else's workspace a
+  // separate, unsaved choice applies instead, limited to what the owner's
+  // plan allows, so switching back to Default finds the preference intact.
+  const [backendPref, setConvexBackendType] = useState<'platform' | 'user' | 'none' | 'muhkoo'>(
     () => (isManagedConvexEnabled() ? 'platform' : 'none'),
   );
+  const [sharedBackendChoice, setSharedBackendChoice] = useState<'platform' | 'none' | 'muhkoo' | null>(null);
+  useEffect(() => setSharedBackendChoice(null), [workspaceId]);
+  const convexBackendType: 'platform' | 'user' | 'none' | 'muhkoo' = (() => {
+    if (!ownerCapabilities) return backendPref;
+    const fallback = ownerCapabilities.managedConvex ? 'platform' : 'none';
+    const choice = sharedBackendChoice ?? backendPref;
+    if (choice === 'none') return 'none';
+    if (choice === 'muhkoo') return ownerCapabilities.muhkoo ? 'muhkoo' : fallback;
+    return fallback; // 'platform', or the user's own Convex, which can't back someone else's project
+  })();
   const [showConvexSelector, setShowConvexSelector] = useState(false);
   const [convexConnecting, setConvexConnecting] = useState(false);
   const convexSelectorRef = useRef<HTMLDivElement>(null);
@@ -1440,18 +1457,7 @@ export default function LandingV2() {
   const managedBackendLocked = ownerCapabilities
     ? !ownerCapabilities.managedConvex
     : userTier === 'free' && process.env.NEXT_PUBLIC_ALLOW_CLOUD_CONVEX_FOR_ALL !== 'true';
-  // Your own Convex account can't back a project someone else owns: switch
-  // away from it while such a workspace is picked (not saved as a preference).
-  useEffect(() => {
-    if (!ownerCapabilities || convexBackendType !== 'user') return;
-    setConvexBackendType(ownerCapabilities.managedConvex ? 'platform' : 'none');
-  }, [ownerCapabilities, convexBackendType]);
-  useEffect(() => {
-    if (ownerCapabilities && !ownerCapabilities.swift && platform === 'swift') setPlatform('sandboxed-web');
-    if (ownerCapabilities && !ownerCapabilities.muhkoo && convexBackendType === 'muhkoo') {
-      setConvexBackendType(ownerCapabilities.managedConvex ? 'platform' : 'none');
-    }
-  }, [ownerCapabilities, platform, convexBackendType]);
+
   // Global kill switch (NEXT_PUBLIC_DISABLE_MANAGED_CONVEX): when off, the
   // managed option is hidden entirely and only BYOC / No Backend remain.
   const managedConvexEnabled = isManagedConvexEnabled();
@@ -1741,6 +1747,7 @@ export default function LandingV2() {
         workspace_create_not_allowed: { title: "Can't create projects there", description: "The workspace's owner hasn't allowed members to create projects in it." },
         workspace_owner_limit: { title: "Workspace is full", description: "This workspace's owner has reached their plan's project limit." },
         workspace_byoc_owner_only: { title: 'Choose a different backend', description: 'Bring your own Convex is only available to the workspace owner. Choose Managed or No backend.' },
+        workspace_cross_site: { title: 'Start from Botflow', description: 'For your safety, projects in a workspace can only be started from Botflow itself. Pick the workspace below and try again.' },
         workspace_owner_swift_requires_pro: { title: "Swift isn't available in this workspace", description: "Swift projects need the workspace owner to be on Pro or Max." },
         workspace_owner_convex_requires_pro: { title: "Managed backends aren't available in this workspace", description: "The workspace owner's plan doesn't include a Botflow-managed backend. Choose No backend." },
         workspace_owner_convex_limit_reached: { title: 'Workspace backend limit reached', description: "The workspace owner has used all of their plan's managed backends. Choose No backend, or ask them to free one." },
@@ -1816,6 +1823,9 @@ export default function LandingV2() {
         const storedParamsObj = new URLSearchParams(storedParams);
         const storedModel = storedParamsObj.get('model');
         const storedPlatform = storedParamsObj.get('platform');
+        // The workspace chosen before signing in (applied once the list loads).
+        const storedWorkspace = storedParamsObj.get('workspaceId');
+        if (storedWorkspace) setWorkspaceId(storedWorkspace);
         if (storedModel) {
           setModel(resolveModelId(storedModel));
         }
@@ -1830,13 +1840,15 @@ export default function LandingV2() {
     if (isSignedIn && pendingParams) {
       setShowAuthDialog(false);
       const cloudForAll = process.env.NEXT_PUBLIC_ALLOW_CLOUD_CONVEX_FOR_ALL === 'true';
-      const needsConvex = convexBackendType !== 'none'
+      // Same rule as start(): nothing to connect in someone else's workspace.
+      const needsConvex = !ownerCapabilities
+        && convexBackendType !== 'none'
         && convexBackendType !== 'muhkoo'
         && ((!cloudForAll && userTier === 'free') || convexBackendType === 'user' || !isManagedConvexEnabled())
         && !hasConvexOAuth;
       setProjectStep(needsConvex ? 'convex' : 'name');
     }
-  }, [isSignedIn, pendingParams, userTier, convexBackendType, hasConvexOAuth]);
+  }, [isSignedIn, pendingParams, userTier, convexBackendType, hasConvexOAuth, ownerCapabilities]);
 
   const orgJsonLd = {
     '@context': 'https://schema.org',
@@ -2202,7 +2214,7 @@ export default function LandingV2() {
                                     }
                                     // In someone else's workspace the owner's plan decides; it
                                     // isn't saved as this user's own preference.
-                                    if (ownerCapabilities) setConvexBackendType('platform');
+                                    if (ownerCapabilities) setSharedBackendChoice('platform');
                                     else void saveBackendPreference('platform');
                                     setShowConvexSelector(false);
                                   }}
@@ -2255,7 +2267,11 @@ export default function LandingV2() {
                                 )}
                                 <button
                                   type="button"
-                                  onClick={() => { void saveBackendPreference('none'); setShowConvexSelector(false); }}
+                                  onClick={() => {
+                                    if (ownerCapabilities) setSharedBackendChoice('none');
+                                    else void saveBackendPreference('none');
+                                    setShowConvexSelector(false);
+                                  }}
                                   className={cn(
                                     'flex w-full items-start gap-2.5 px-3 py-2.5 text-sm transition text-left border-t border-[var(--sand-border)]',
                                     convexBackendType === 'none' ? 'bg-[var(--sand-elevated)]' : 'hover:bg-[var(--sand-elevated)]',
@@ -2271,7 +2287,11 @@ export default function LandingV2() {
                                 {(ownerCapabilities ? ownerCapabilities.muhkoo : isBetaUser) && platform === 'sandboxed-web' && (
                                   <button
                                     type="button"
-                                    onClick={() => { setConvexBackendType('muhkoo'); setShowConvexSelector(false); }}
+                                    onClick={() => {
+                                      if (ownerCapabilities) setSharedBackendChoice('muhkoo');
+                                      else setConvexBackendType('muhkoo');
+                                      setShowConvexSelector(false);
+                                    }}
                                     className={cn(
                                       'flex w-full items-start gap-2.5 px-3 py-2.5 text-sm transition text-left border-t border-[var(--sand-border)]',
                                       convexBackendType === 'muhkoo' ? 'bg-[var(--sand-elevated)]' : 'hover:bg-[var(--sand-elevated)]',

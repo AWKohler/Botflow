@@ -6,7 +6,7 @@ import { eq } from 'drizzle-orm';
 import { isConvexQuotaError, provisionConvexBackend } from '@/lib/convex-platform';
 import { getUserTierAndLimits, isBetaUser } from '@/lib/tier';
 import { countUserConvexProjects, countUserProjects, projectWithinOwnerLimit } from '@/lib/usage';
-import { creationColumns, resolveCreationTarget } from '@/lib/workspaces';
+import { creationColumns, resolveCreationTarget, resyncWorkspaceSwitches } from '@/lib/workspaces';
 import { getUserCredentials, setUserCredentials, type UserCredentials } from '@/lib/user-credentials';
 import { isManagedConvexEnabled, normalizeProjectPlatform, type ProjectPlatform, type BackendType } from '@/lib/project-platform';
 import { resolveModelId } from '@/lib/agent/models';
@@ -165,8 +165,9 @@ export async function GET(request: Request) {
   // This route creates a project on a plain GET. Creating one in a workspace
   // (possibly someone else's, on your credits) must start on Botflow itself,
   // not from a link or image on another site.
-  if (requestedWorkspace && request.headers.get('sec-fetch-site') === 'cross-site') {
-    return errorRedirect('workspace_not_found');
+  const fetchSite = request.headers.get('sec-fetch-site');
+  if (requestedWorkspace && fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+    return errorRedirect('workspace_cross_site');
   }
   const target = await resolveCreationTarget(userId, requestedWorkspace);
   if (!target.ok) return errorRedirect(target.code);
@@ -376,10 +377,11 @@ export async function GET(request: Request) {
     // Parallel creates in someone else's workspace could all pass the count
     // above; the latest past the owner's limit give their slot back before
     // anything is provisioned for them.
-    if (ownerProjectLimit !== null && !(await projectWithinOwnerLimit(project.id, ownerId, ownerProjectLimit))) {
+    if (ownerProjectLimit !== null && !(await projectWithinOwnerLimit(ownerId, ownerProjectLimit))) {
       await db.delete(projects).where(eq(projects.id, project.id));
       return errorRedirect('workspace_owner_limit');
     }
+    if (target.workspaceId) await resyncWorkspaceSwitches(project.id);
 
     if (backendType === 'none') {
       // No backend selected — skip provisioning entirely. The project will use

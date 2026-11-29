@@ -521,8 +521,10 @@ describe('the landing page creation path (/start)', () => {
     await signInAs(MEMBER);
     const { GET } = await import('@/app/start/route');
     const qs = new URLSearchParams({ platform: 'sandboxed-web', backendType: 'none', workspaceId: ws.id });
-    const res = await callRoute(GET, { path: `/start?${qs}`, headers: { 'sec-fetch-site': 'cross-site' } });
-    expect(res.headers.get('location')).toContain('error=');
+    for (const site of ['cross-site', 'same-site']) {
+      const res = await callRoute(GET, { path: `/start?${qs}`, headers: { 'sec-fetch-site': site } });
+      expect(res.headers.get('location')).toContain('error=workspace_cross_site');
+    }
     expect(await db().select().from(projects)).toHaveLength(0);
   });
 
@@ -649,5 +651,41 @@ describe('round 1 review fixes', () => {
     const { GET } = await projectsRoute();
     const list = await (await callRoute(GET, {})).json();
     expect(list[0].createdByName).toBe('Maya Lindholm');
+  });
+});
+
+
+describe('round 2 review fixes', () => {
+  const move = async (id: string, workspaceId: unknown) => {
+    const { POST } = await moveRoute();
+    return callRoute(POST, { method: 'POST', params: { id }, body: { workspaceId } });
+  };
+
+  test("a project moved back to Default doesn't keep the workspace's permissions", async () => {
+    const ws = await createWorkspace({ ownerId: OWNER, editorsCanPush: true, editorsManageBackend: true, shareOwnerCredits: true });
+    const p = await createProject({ userId: OWNER });
+    await signInAs(OWNER);
+    expect((await move(p.id, ws.id)).status).toBe(200);
+    expect(await project(p.id)).toMatchObject({ editorsCanPush: true, editorsManageBackend: true });
+    expect((await move(p.id, 'default')).status).toBe(200);
+    expect(await project(p.id)).toMatchObject({ editorsCanPush: false, editorsManageBackend: false, shareOwnerCredits: false, shareOwnerOauth: false });
+  });
+
+  test("deleting a workspace doesn't leave its permissions on its projects", async () => {
+    const ws = await createWorkspace({ ownerId: OWNER, editorsCanPush: true, editorsManageBackend: true });
+    const p = await createProject({ userId: OWNER, workspaceId: ws.id, editorsCanPush: true, editorsManageBackend: true });
+    await signInAs(OWNER);
+    const { DELETE } = await workspaceRoute();
+    await callRoute(DELETE, { method: 'DELETE', params: { id: ws.id } });
+    expect(await project(p.id)).toMatchObject({ workspaceId: null, editorsCanPush: false, editorsManageBackend: false });
+  });
+
+  test('a re-sync copies the current workspace switches onto a project that missed a change', async () => {
+    const { resyncWorkspaceSwitches } = await import('@/lib/workspaces');
+    const ws = await createWorkspace({ ownerId: OWNER, editorsManageBackend: false });
+    // As if inserted with values read just before a switch change committed.
+    const p = await createProject({ userId: OWNER, workspaceId: ws.id, editorsManageBackend: true });
+    await resyncWorkspaceSwitches(p.id);
+    expect((await project(p.id)).editorsManageBackend).toBe(false);
   });
 });

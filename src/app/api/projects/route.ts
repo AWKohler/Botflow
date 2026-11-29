@@ -12,6 +12,7 @@ import {
   creationColumns,
   memberWorkspaceIds,
   resolveCreationTarget,
+  resyncWorkspaceSwitches,
 } from '@/lib/workspaces';
 import { getUserTierAndLimits, isBetaUser } from '@/lib/tier';
 import { countUserProjects, projectWithinOwnerLimit } from '@/lib/usage';
@@ -226,7 +227,7 @@ export async function POST(request: NextRequest) {
 
     // Parallel creates can all pass the count above; the latest past the
     // limit give their slot back.
-    if (!beta && !(await projectWithinOwnerLimit(newProject.id, ownerId, limits.maxProjects))) {
+    if (!beta && !(await projectWithinOwnerLimit(ownerId, limits.maxProjects))) {
       await db.delete(projects).where(eq(projects.id, newProject.id));
       if (target.onBehalfOfOwner) {
         return NextResponse.json(
@@ -242,6 +243,7 @@ export async function POST(request: NextRequest) {
       });
     }
 
+    if (target.workspaceId) await resyncWorkspaceSwitches(newProject.id);
     return NextResponse.json(newProject, { status: 201 });
   } catch (err) {
     console.error(err);

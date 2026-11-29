@@ -96,11 +96,17 @@ export default function ProjectsPage() {
   }, [workspaces]);
 
   // A project filed under a workspace the list doesn't have yet (an invite
-  // claimed by the projects request a moment ago): fetch the list again.
+  // claimed by the projects request a moment ago): fetch the list again,
+  // once per unknown workspace (it may also be one the user just lost).
+  const retriedWorkspaceKeys = useRef(new Set<string>());
   useEffect(() => {
     if (!workspaces) return;
     const known = new Set([...workspaces.map((w) => w.id), SHARED_KEY, DEFAULT_WORKSPACE_ID]);
-    if (projects.some((p) => p.workspaceKey && !known.has(p.workspaceKey))) void reloadWorkspaces();
+    const unknown = [...new Set(projects.map((p) => p.workspaceKey).filter((k): k is string => Boolean(k) && !known.has(k!)))];
+    const fresh = unknown.filter((k) => !retriedWorkspaceKeys.current.has(k));
+    if (fresh.length === 0) return;
+    for (const k of fresh) retriedWorkspaceKeys.current.add(k);
+    void reloadWorkspaces();
   }, [projects, workspaces, reloadWorkspaces]);
 
   const selectWorkspace = (value: string) => {
@@ -144,6 +150,9 @@ export default function ProjectsPage() {
     }
     if (from && !from.isDefault && from.memberCount > 0) {
       warnings.push(`Members of ${from.name} lose access to it.`);
+    }
+    if (from && !from.isDefault && target.isDefault && (from.editorsCanPush || from.editorsManageBackend || from.shareOwnerCredits)) {
+      warnings.push(`${from.name}'s GitHub, backend and credit permissions don't come with it: they're turned off for this project. You can turn them back on from its share sheet.`);
     }
     if (warnings.length > 0 && !window.confirm(`Move “${project.name}” to ${target.name}?\n\n${warnings.join('\n\n')}`)) {
       return;

@@ -37,25 +37,17 @@ export async function countUserProjects(userId: string): Promise<number> {
 }
 
 /**
- * After inserting `projectId` for `ownerId`: is it within `limit`, counting
- * only the owner's live projects created up to and including it? Count and
- * insert are separate statements, so parallel creates could each pass a
- * count taken before any of them landed; checking the rank afterwards lets
- * the losers delete themselves (the earliest ones keep their slot).
+ * After inserting a project for `ownerId` (and once that insert has
+ * committed): is the owner still within `limit`? Count and insert are
+ * separate statements, so parallel creates can all pass the count taken
+ * before them; each then re-counts every committed live project and, if
+ * over, deletes itself. Of any set of creates that together overshoot, the
+ * one whose re-count runs last sees all of them, so they can't all stay.
+ * (Under a burst, two can both see an overshoot and both give up: the user
+ * just tries again.)
  */
-export async function projectWithinOwnerLimit(projectId: string, ownerId: string, limit: number): Promise<boolean> {
-  const db = getDb();
-  const result = await db
-    .select({ count: sql<number>`count(*)::int` })
-    .from(projects)
-    .where(
-      and(
-        eq(projects.userId, ownerId),
-        isNull(projects.deletedAt),
-        sql`(${projects.createdAt}, ${projects.id}) <= (select p2.created_at, p2.id from ${projects} p2 where p2.id = ${projectId})`,
-      ),
-    );
-  return (result[0]?.count ?? 0) <= limit;
+export async function projectWithinOwnerLimit(ownerId: string, limit: number): Promise<boolean> {
+  return (await countUserProjects(ownerId)) <= limit;
 }
 
 /**

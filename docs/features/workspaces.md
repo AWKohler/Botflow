@@ -32,13 +32,22 @@ everyone in it can open every project in it and create new ones. Code:
   and when one is created there, so code that reads the row directly (an
   older deployment still serving during a rollout) agrees. "Share my
   subscription" is not offered for workspaces.
+- **Leaving a workspace** (moved to Default, or the workspace deleted) turns
+  the project's own switches off: the workspace's permissions don't stay
+  behind. The owner can turn them on again from the project's share sheet.
+- **Mirror races**: after creating a project in a workspace or moving one in,
+  a second statement re-copies the switches from the workspace
+  (`resyncWorkspaceSwitches`), so a switch change committing concurrently
+  can't be missed.
 - **Limits under concurrency**: count and insert are separate statements, so
-  after inserting, a create checks its rank among the owner's live projects
-  and deletes itself if it landed past the limit (`projectWithinOwnerLimit`).
+  after inserting, a create re-counts the owner's live projects and deletes
+  itself if over (`projectWithinOwnerLimit`). Of creates that together
+  overshoot, the last to re-count sees them all; under a burst two may both
+  give up (the user retries).
 - **Landing page**: a workspace shared with you reports what can be created
   in it on the owner's plan (`creation`), and the landing controls follow it
   (no bring-your-own-Convex, no Convex sign-in step). `/start` refuses a
-  cross-site request that names a workspace.
+  request that names a workspace unless `Sec-Fetch-Site` is `same-origin` or `none`.
 - **Privacy**: only owners see invitees' email addresses and pending
   invites, on both the workspace and the project share sheet.
 - **Moving**: only a project's owner moves it, and only between workspaces
