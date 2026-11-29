@@ -259,3 +259,28 @@ describe("disconnect", () => {
     expect((await getUserCredentials("u-disc")).codexOAuthAccessToken).toBeNull();
   });
 });
+
+describe("a refresh that outlives its lock", () => {
+  test("can't write the old sign-in back over a disconnect", async () => {
+    const { clearUserCredentials } = await import("@/lib/user-credentials");
+    const { clearRescuedCodexCredentials, withCodexSignInLock } = await import("./codex-oauth");
+    await createUser({ id: "u-slow" });
+    await setUserCredentials("u-slow", EXPIRED);
+    // OpenAI answers only after the disconnect has given up waiting for the lock.
+    server.use(
+      http.post(TOKEN_URL, async () => {
+        await new Promise((r) => setTimeout(r, 6_500));
+        return HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 864000 });
+      }),
+    );
+    const refreshing = getFreshCodexCredentials(EXPIRED, "u-slow");
+    await new Promise((r) => setTimeout(r, 200));
+    await withCodexSignInLock("u-slow", async () => {
+      await clearUserCredentials("u-slow", ["codexOAuthAccessToken", "codexOAuthRefreshToken", "codexOAuthExpiresAt", "codexOAuthAccountId"]);
+      await clearRescuedCodexCredentials("u-slow");
+    });
+    expect(await refreshing).toBeNull();
+    expect((await getUserCredentials("u-slow")).codexOAuthAccessToken).toBeNull();
+    expect(await getFreshCodexCredentials(EXPIRED, "u-slow")).toBeNull();
+  }, 20_000);
+});

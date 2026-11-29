@@ -36,6 +36,8 @@ export interface FreshCodexCreds {
 
 type RefreshOutcome =
   | { kind: "refreshed"; creds: FreshCodexCreds }
+  /** The user signed in again or disconnected meanwhile: nothing was saved. */
+  | { kind: "superseded" }
   /** OpenAI refused this refresh token: expired, revoked, or already rotated. */
   | { kind: "rejected" }
   /** No verdict on the token (network error, 429, 5xx): it may still be good. */
@@ -49,6 +51,7 @@ type RefreshOutcome =
 async function refreshCodexOAuthToken(
   refreshToken: string,
   userId: string,
+  generation: string | null,
 ): Promise<RefreshOutcome> {
   let refreshRes: Response;
   try {
@@ -97,9 +100,15 @@ async function refreshCodexOAuthToken(
   };
   // The old pair is dead from here on: the new one must not be lost. Keep a
   // short-lived copy first (read before any other refresh), then save it.
+  if (await signInChanged(userId, generation)) return { kind: "superseded" };
   await keepRescued(userId, fresh);
   let saved = false;
   for (let attempt = 0; attempt < 3 && !saved; attempt++) {
+    // Never save over a sign-in or a disconnect that happened meanwhile.
+    if (await signInChanged(userId, generation)) {
+      await redis.del(rescueKey(userId)).catch(() => {});
+      return { kind: "superseded" };
+    }
     try {
       await setUserCredentials(userId, {
         codexOAuthAccessToken: fresh.accessToken,
@@ -114,6 +123,23 @@ async function refreshCodexOAuthToken(
   }
   if (saved) await redis.del(rescueKey(userId)).catch(() => {});
   return { kind: "refreshed", creds: fresh };
+}
+
+/**
+ * Sign-in generation: bumped by every sign-in and disconnect before it
+ * writes. A refresh notes it when it starts and saves nothing once it has
+ * changed, so even a refresh that outlived its lock can't write an old
+ * sign-in back over a newer one (or over a disconnect).
+ */
+const generationKey = (userId: string) => `codex-signin-gen:${userId}`;
+
+async function signInGeneration(userId: string): Promise<string | null> {
+  const value = await redis.get<string | number>(generationKey(userId)).catch(() => null);
+  return value === null || value === undefined ? null : String(value);
+}
+
+async function signInChanged(userId: string, noted: string | null): Promise<boolean> {
+  return (await signInGeneration(userId)) !== noted;
 }
 
 /** A refreshed set that could not be saved yet (see refreshCodexOAuthToken).
@@ -176,6 +202,7 @@ export async function getFreshCodexCredentials(
   // (An unsaved rotation, if any, is used and saved under the lock below.)
 
   const outcome = await withRefreshLock(userId, async () => {
+    const generation = await signInGeneration(userId);
     // Whatever we were handed may be stale: read again now that we hold the lock.
     let stored: Awaited<ReturnType<typeof getUserCredentials>>;
     try {
@@ -198,6 +225,7 @@ export async function getFreshCodexCredentials(
     const latest = newestOf(storedSet, rescuedNow);
     if (rescuedNow && latest === rescuedNow) {
       // An unsaved rotation: save it now that we hold the lock.
+      if (await signInChanged(userId, generation)) return null;
       try {
         await setUserCredentials(userId, {
           codexOAuthAccessToken: rescuedNow.accessToken,
@@ -214,7 +242,7 @@ export async function getFreshCodexCredentials(
     }
     if (!codexNeedsRefresh(latest.expiresAt)) return latest;
     if (!latest.refreshToken) return null;
-    return refreshLocked(latest, userId);
+    return refreshLocked(latest, userId, generation);
   });
   // No refresh without the lock: hand back what we have (it may still work,
   // and the next request tries again).
@@ -235,11 +263,11 @@ const LOCK_TIMEOUT = Symbol("lock-timeout");
  * the lock can't be had within ~20s, gives up with LOCK_TIMEOUT rather than
  * refreshing unlocked.
  */
-async function withRefreshLock<T>(userId: string, fn: () => Promise<T>): Promise<T | typeof LOCK_TIMEOUT> {
+async function withRefreshLock<T>(userId: string, fn: () => Promise<T>, waitMs = 20_000): Promise<T | typeof LOCK_TIMEOUT> {
   if (!REDIS_CONFIGURED) return fn();
   const key = `codex-refresh-lock:${userId}`;
   const token = randomUUID();
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + waitMs;
   for (;;) {
     const got = await redis.set(key, token, { nx: true, ex: REFRESH_LOCK_TTL_SECONDS }).catch(() => null);
     if (got === "OK") break;
@@ -255,23 +283,24 @@ async function withRefreshLock<T>(userId: string, fn: () => Promise<T>): Promise
 }
 
 /**
- * Change the user's ChatGPT sign-in (sign in, disconnect) under the same lock
- * refreshes take, so a refresh or the save of an unsaved rotation can never
- * land in between and write the old sign-in back. `fn` should also clear the
+ * Change the user's ChatGPT sign-in (sign in, disconnect). The sign-in
+ * generation is bumped first, so a refresh in flight saves nothing after
+ * this; then, ideally under the refresh lock, `fn` writes. The wait for the
+ * lock is short (the sign-in screen polls every few seconds): the generation
+ * already makes going ahead without it safe. `fn` should also clear the
  * unsaved rotation (clearRescuedCodexCredentials).
  */
 export async function withCodexSignInLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
-  const result = await withRefreshLock(userId, fn);
-  // Couldn't get the lock in time: the user asked for this, so do it anyway
-  // (a refresh still running then saves at worst an older set, replaced by
-  // the next sign-in).
+  await redis.incr(generationKey(userId)).catch(() => {});
+  const result = await withRefreshLock(userId, fn, 5_000);
   return result === LOCK_TIMEOUT ? fn() : result;
 }
 
 /** Refresh `latest` (caller holds the lock and has just read it). */
-async function refreshLocked(latest: FreshCodexCreds, userId: string): Promise<FreshCodexCreds | null> {
-  const outcome = await refreshCodexOAuthToken(latest.refreshToken!, userId);
+async function refreshLocked(latest: FreshCodexCreds, userId: string, generation: string | null): Promise<FreshCodexCreds | null> {
+  const outcome = await refreshCodexOAuthToken(latest.refreshToken!, userId, generation);
   if (outcome.kind === "refreshed") return outcome.creds;
+  if (outcome.kind === "superseded") return null;
   if (outcome.kind === "transient") return latest;
   // Rejected: expired, revoked, or (despite the lock) already rotated by a
   // refresh that didn't go through us. A newer set stored since is still good.

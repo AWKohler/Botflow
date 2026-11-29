@@ -440,6 +440,8 @@ export async function removeLegacyOpenCodeCodexAuth(projectId: string): Promise<
     "const f = process.argv[1];",
     "let text;",
     "try { text = fs.readFileSync(f, 'utf8'); } catch (e) { if (e && e.code === 'ENOENT') { console.log('ABSENT'); process.exit(0); } throw e; }",
+    // Empty, or not holding a sign-in at all (even if it is corrupt): nothing to remove.
+    "if (!text.trim() || !text.includes('oauth')) { console.log('ABSENT'); process.exit(0); }",
     "const a = JSON.parse(text);",
     "if (!a || !a.openai || a.openai.type !== 'oauth') { console.log('ABSENT'); process.exit(0); }",
     "delete a.openai;",

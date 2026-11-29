@@ -171,3 +171,45 @@ describe("install", () => {
     expect(script).toContain(`trap 'rm -rf "$tmp"' EXIT`);
   });
 });
+
+describe("legacy OpenCode sign-in cleanup", () => {
+  async function runWith(content: string | null) {
+    const { createLocalSandbox } = await import("@/test/local-sandbox");
+    const fs = await import("node:fs");
+    const local = createLocalSandbox();
+    const authDir = path.join(local.root, ".local", "share", "opencode");
+    fs.mkdirSync(authDir, { recursive: true });
+    if (content !== null) fs.writeFileSync(path.join(authDir, "auth.json"), content);
+    const { vi } = await import("vitest");
+    vi.resetModules();
+    vi.doMock("@/lib/vercel-sandbox", () => ({ getOrCreatePersistentSandbox: async () => local.sandbox }));
+    const { removeLegacyOpenCodeCodexAuth } = await import("../opencode/setup");
+    try {
+      const result = await removeLegacyOpenCodeCodexAuth("p1").catch((e: Error) => `error: ${e.message.slice(0, 40)}`);
+      const after = content === null ? null : fs.readFileSync(path.join(authDir, "auth.json"), "utf8");
+      return { result, after };
+    } finally {
+      vi.doUnmock("@/lib/vercel-sandbox");
+      local.cleanup();
+    }
+  }
+
+  test("removes only the ChatGPT entry", async () => {
+    const { result, after } = await runWith(JSON.stringify({ openai: { type: "oauth", access: "A" }, xai: { type: "api", key: "bfap_x" } }));
+    expect(result).toBe("removed");
+    expect(JSON.parse(after!)).toEqual({ xai: { type: "api", key: "bfap_x" } });
+  });
+
+  test.each([
+    ["no file", null],
+    ["no ChatGPT entry", JSON.stringify({ xai: { type: "api", key: "bfap_x" } })],
+    ["an empty file", ""],
+    ["a corrupt file without a sign-in", "{not json"],
+  ])("%s → absent", async (_label, content) => {
+    expect((await runWith(content)).result).toBe("absent");
+  });
+
+  test("a corrupt file that may hold a sign-in is an error (tried again later)", async () => {
+    expect((await runWith('{"openai":{"type":"oauth"')).result).toMatch(/^error/);
+  });
+});

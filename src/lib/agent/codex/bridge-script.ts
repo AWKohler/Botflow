@@ -38,7 +38,7 @@
 import { CHECKPOINT_LIB_SOURCE } from "../checkpoints/script";
 import { STEER_LIB_SOURCE } from "../steer-script";
 
-export const CODEX_SCRIPTS_VERSION = "4";
+export const CODEX_SCRIPTS_VERSION = "5";
 
 export const CODEX_BRIDGE_SOURCE = `#!/usr/bin/env node
 /* eslint-disable */
@@ -357,10 +357,39 @@ function liveDescendants(root) {
   return out;
 }
 
-/** Everything this turn started: marked (Linux), plus what is still below
- *  Codex (catches commands that dropped the marker: env -i, sudo). */
-function processesOfThisTurn(root) {
-  return [...new Set([...markedProcesses(), ...liveDescendants(root)])].filter((pid) => pid !== process.pid);
+/** A process's start time (Linux /proc/<pid>/stat field 22), which tells a
+ *  process apart from a later one that reuses its pid. */
+function startTimeOf(pid) {
+  try {
+    const stat = readFileSync("/proc/" + pid + "/stat", "latin1");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    return fields[19] || null;
+  } catch { return null; }
+}
+
+// Processes seen below Codex while the turn ran, with their start times.
+// Covers a command that dropped the marker (env -i, sudo) and was then
+// re-parented by a stop that killed Codex first; a pid is only ever killed
+// while it still has the start time it was seen with.
+const tracked = new Map();
+let serverExited = false;
+function trackProcesses() {
+  if (!server || serverExited || !server.pid || !existsSync("/proc/self/stat")) return;
+  for (const pid of liveDescendants(server.pid)) {
+    if (tracked.has(pid)) continue;
+    const started = startTimeOf(pid);
+    if (started) tracked.set(pid, started);
+  }
+}
+
+/** Everything this turn started: marked (Linux), what is still below Codex,
+ *  and what was seen below it and is still the same process. */
+function processesOfThisTurn() {
+  const pids = new Set(markedProcesses());
+  if (server && server.pid && !serverExited) for (const pid of liveDescendants(server.pid)) pids.add(pid);
+  for (const [pid, started] of tracked) if (startTimeOf(pid) === started) pids.add(pid);
+  pids.delete(process.pid);
+  return [...pids];
 }
 
 /**
@@ -368,19 +397,17 @@ function processesOfThisTurn(root) {
  * in the background (a dev server) running, like the other agents; a stop or
  * a failure ("sweep") also ends every process this turn started.
  */
-function killServer(sweep) {
-  if (!server) return;
-  if (!sweep || !server.pid) {
-    try { process.kill(-server.pid, "SIGKILL"); } catch { try { server.kill("SIGKILL"); } catch {} }
-    return;
-  }
-  // Freeze first, then look again: a process can't fork away between the
-  // look and the kill.
-  const frozen = new Set();
-  try { process.kill(-server.pid, "SIGSTOP"); } catch {}
+// Frozen (SIGSTOP) processes of this turn, waiting for the kill.
+const frozen = new Set();
+let killed = false;
+
+/** Freeze everything this turn started, then look again until nothing new
+ *  appears: a process can't fork away between the look and the kill. */
+function freezeTurn() {
+  if (server && server.pid && !serverExited) { try { process.kill(-server.pid, "SIGSTOP"); } catch {} }
   for (let round = 0; round < 3; round++) {
     let added = 0;
-    for (const pid of processesOfThisTurn(server.pid)) {
+    for (const pid of processesOfThisTurn()) {
       if (frozen.has(pid)) continue;
       frozen.add(pid);
       added++;
@@ -388,7 +415,16 @@ function killServer(sweep) {
     }
     if (added === 0) break;
   }
-  try { process.kill(-server.pid, "SIGKILL"); } catch { try { server.kill("SIGKILL"); } catch {} }
+}
+
+function killServer(sweep) {
+  if (!server || killed) return;
+  killed = true;
+  if (sweep) freezeTurn();
+  // Codex's own group; never a pid Node has already reaped (it could be reused).
+  if (server.pid && !serverExited) {
+    try { process.kill(-server.pid, "SIGKILL"); } catch { try { server.kill("SIGKILL"); } catch {} }
+  }
   for (const pid of frozen) { try { process.kill(pid, "SIGKILL"); } catch {} }
 }
 process.on("exit", () => {
@@ -408,7 +444,11 @@ server = spawn(codexBin, args, {
 });
 server.stderr.on("data", (d) => { stderrTail = (stderrTail + d.toString()).slice(-3000); });
 server.on("error", (err) => fail("Codex failed to start: " + (err && err.message ? err.message : String(err))));
+// Note what runs below Codex now and then (see "tracked").
+const trackPoll = setInterval(trackProcesses, 2000);
+trackPoll.unref();
 server.on("exit", (code, signal) => {
+  serverExited = true;
   const report = () => {
     if (!finished && !stopRequested) fail("Codex exited unexpectedly (" + (signal || code) + "). " + stderrTail.slice(-1200));
   };
@@ -620,7 +660,10 @@ process.on("SIGTERM", () => {
   if (stopRequested || finished) return;
   stopRequested = true;
   sweepOnExit = true;
-  try { interrupt(); } catch {}
+  // Stop everything this turn started right away, while Codex is likely
+  // still there to be looked under (the stop script may be signalling it
+  // too); the kill follows below.
+  try { freezeTurn(); } catch {}
   try { flushDeltas(); } catch {}
   try { settleSteers(); } catch {}
   try { emitTurnSummary(true); } catch {}
