@@ -61,7 +61,9 @@ export async function POST(req: NextRequest) {
             signal: AbortSignal.timeout(10_000),
           });
         } catch {
-          // Slow or unreachable: nothing was redeemed, so check again later.
+          // Slow or unreachable: most likely nothing was handed out, so check
+          // again (a code that was handed out is lost, and the next check or
+          // the device code's own expiry ends the sign-in).
           return NextResponse.json({ status: 'pending' });
         }
 

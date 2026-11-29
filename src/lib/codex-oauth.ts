@@ -279,6 +279,11 @@ function newestOf(a: FreshCodexCreds, b: FreshCodexCreds | null): FreshCodexCred
 const REFRESH_LOCK_TTL_SECONDS = 30;
 const LOCK_TIMEOUT = Symbol("lock-timeout");
 
+/** Compare-and-delete (the test fake recognises it by its first line). */
+const RELEASE_LOCK_SCRIPT = `-- botflow:compare-and-delete
+if redis.call("GET", KEYS[1]) == ARGV[1] then return redis.call("DEL", KEYS[1]) end
+return 0`;
+
 /**
  * Run `fn` holding the user's refresh lock (longer than a refresh's 15s
  * timeout plus its save). Without Redis (local dev) there is no lock. When
@@ -325,16 +330,15 @@ async function withRefreshLock<T>(
     }
     if (held !== token) return false;
     leaseUntil = asked + ttlMs - 5_000;
-    return true;
+    // A reply can arrive late: the lease must still be running now.
+    return Date.now() < leaseUntil;
   };
   try {
     return await fn(stillLocked);
   } finally {
-    // Past the lease the key may already be someone else's: let it expire.
-    if (Date.now() < leaseUntil) {
-      const held = await redis.get<string>(key).catch(() => null);
-      if (held === token) await redis.del(key).catch(() => {});
-    }
+    // Delete it only if it is still ours, in one step (a separate GET and DEL
+    // could delete a lock someone took in between). If that fails, it expires.
+    await redis.eval(RELEASE_LOCK_SCRIPT, [key], [token]).catch(() => {});
   }
 }
 

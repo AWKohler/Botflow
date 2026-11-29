@@ -358,6 +358,50 @@ describe("sign-in changes and refreshes take turns", () => {
     await redis.del("codex-refresh-lock:u-hang");
   });
 
+  test("a lock check whose reply arrives after the lease counts as lost", async () => {
+    const { redis } = await import("@/lib/redis");
+    const { CodexSignInLockLostError, withCodexSignInLock } = await import("./codex-oauth");
+    await createUser({ id: "u-late-ok" });
+    await setUserCredentials("u-late-ok", EXPIRED);
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+    const realGet = redis.get.bind(redis);
+    const attempt = withCodexSignInLock("u-late-ok", async (changing) => {
+      const get = vi.spyOn(redis, "get").mockImplementation(async (k: string) => {
+        const v = await realGet(k);
+        offset += 60_000; // our token, but the reply took a minute
+        return v;
+      });
+      try {
+        await changing();
+      } finally {
+        get.mockRestore();
+      }
+      await setUserCredentials("u-late-ok", { codexOAuthAccessToken: "new" });
+    });
+    try {
+      await expect(attempt).rejects.toBeInstanceOf(CodexSignInLockLostError);
+    } finally {
+      now.mockRestore();
+    }
+    expect((await getUserCredentials("u-late-ok")).codexOAuthAccessToken).toBe("a1");
+    await redis.del("codex-refresh-lock:u-late-ok");
+  });
+
+  test("releasing the lock never deletes one someone else took meanwhile", async () => {
+    const { redis } = await import("@/lib/redis");
+    const { withCodexSignInLock } = await import("./codex-oauth");
+    await withCodexSignInLock("u-rel", async () => {
+      await redis.set("codex-refresh-lock:u-rel", "someone-else");
+    });
+    expect(await redis.get("codex-refresh-lock:u-rel")).toBe("someone-else");
+    await redis.del("codex-refresh-lock:u-rel");
+    // Our own lock is released.
+    await withCodexSignInLock("u-rel", async () => {});
+    expect(await redis.get("codex-refresh-lock:u-rel")).toBeNull();
+  });
+
   test("a refresh that lost its lock saves nothing, and keeps the pair for the next request", async () => {
     const { redis } = await import("@/lib/redis");
     await createUser({ id: "u-lost" });
