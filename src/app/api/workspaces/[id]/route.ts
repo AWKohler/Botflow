@@ -10,8 +10,13 @@ import { NextRequest, NextResponse } from 'next/server';
 import { eq } from 'drizzle-orm';
 import { auth } from '@/lib/auth/server';
 import { getDb } from '@/db';
-import { workspaces } from '@/db/schema';
-import { getWorkspaceAccess, normalizeWorkspaceName, workspaceProjectIds } from '@/lib/workspaces';
+import { projects, workspaces } from '@/db/schema';
+import {
+  getWorkspaceAccess,
+  normalizeWorkspaceName,
+  workspaceProjectIds,
+  workspaceSwitchColumnsFromRow,
+} from '@/lib/workspaces';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -41,7 +46,13 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   if (Object.keys(updates).length === 0) return NextResponse.json({ error: 'Nothing to update.' }, { status: 400 });
 
   updates.updatedAt = new Date();
-  const [workspace] = await getDb().update(workspaces).set(updates).where(eq(workspaces.id, id)).returning();
+  const db = getDb();
+  const [workspace] = await db.update(workspaces).set(updates).where(eq(workspaces.id, id)).returning();
+  // Keep each project's own switch columns in step (read by anything that
+  // doesn't apply the workspace overlay, e.g. an older deployment).
+  if (SWITCHES.some((k) => k !== 'membersCanCreate' && k in updates)) {
+    await db.update(projects).set(workspaceSwitchColumnsFromRow(id)).where(eq(projects.workspaceId, id));
+  }
   return NextResponse.json({ workspace });
 }
 

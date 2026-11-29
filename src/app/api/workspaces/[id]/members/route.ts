@@ -127,11 +127,16 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     return NextResponse.json({ error: 'An invite to that email is already pending.' }, { status: 409 });
   }
 
+  const clerkUser = await findClerkUserByVerifiedEmail(email);
+  // One of the owner's own other addresses.
+  if (clerkUser?.userId === userId) {
+    return NextResponse.json({ error: 'That’s you. You already own this workspace.' }, { status: 400 });
+  }
+
   // Before anyone else can get in: the workspace and every project in it
   // are shared from now on (sticky).
   await markWorkspaceShared(id);
 
-  const clerkUser = await findClerkUserByVerifiedEmail(email);
   const values = {
     userId: clerkUser?.userId ?? null,
     status: clerkUser ? ('active' as const) : ('pending' as const),

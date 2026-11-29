@@ -14,7 +14,10 @@
  *  - The workspace's permission switches replace the per-project share
  *    switches for every project in it (applyWorkspaceSwitches, used by
  *    requireProjectAccess, the one access check every route and agent tool
- *    goes through).
+ *    goes through). They are also copied onto each project's own columns
+ *    (workspaceSwitchColumns) whenever they change or a project enters the
+ *    workspace, so code that reads the project row directly (an older
+ *    deployment still serving during a rollout) sees the same values.
  *  - A project moves only between workspaces with the same owner, and only
  *    its owner can move it.
  *  - Sharing a workspace (first invite) marks it and all its projects
@@ -22,10 +25,13 @@
  *    a member's first visit to each project purges its sandbox first.
  */
 import { and, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm';
+import type { AnyPgColumn } from 'drizzle-orm/pg-core';
 import { getDb } from '@/db';
 import { projects, workspaceMembers, workspaces, type Project, type Workspace, type WorkspaceMember } from '@/db/schema';
 import { SHARING_ENABLED } from '@/lib/feature-flags';
 import { inviteExpired } from '@/lib/sharing';
+import { getUserTier, isBetaUser } from '@/lib/tier';
+import { isManagedConvexEnabled, isSwiftPlatformEnabled } from '@/lib/project-platform';
 
 export const DEFAULT_WORKSPACE_NAME = 'Default';
 /** The id clients use for a user's own Default workspace. */
@@ -117,6 +123,32 @@ export function applyWorkspaceSwitches<P extends Pick<Project, SwitchFields>>(
   };
 }
 
+/** The project columns that mirror a workspace's switches. */
+export function workspaceSwitchColumns(
+  workspace: Pick<Workspace, 'editorsCanPush' | 'editorsManageBackend' | 'shareOwnerCredits'>,
+) {
+  return {
+    editorsCanPush: workspace.editorsCanPush,
+    editorsManageBackend: workspace.editorsManageBackend,
+    shareOwnerCredits: workspace.shareOwnerCredits,
+    shareOwnerOauth: false,
+  };
+}
+
+/** Same, read from the workspace row inside the statement that writes the
+ *  project (so a concurrent switch change can't be overwritten with stale
+ *  values). */
+export function workspaceSwitchColumnsFromRow(workspaceId: string) {
+  const col = (c: AnyPgColumn) =>
+    sql<boolean>`coalesce((select ${c} from ${workspaces} where ${workspaces.id} = ${workspaceId}), false)`;
+  return {
+    editorsCanPush: col(workspaces.editorsCanPush),
+    editorsManageBackend: col(workspaces.editorsManageBackend),
+    shareOwnerCredits: col(workspaces.shareOwnerCredits),
+    shareOwnerOauth: false,
+  };
+}
+
 export async function loadWorkspace(workspaceId: string): Promise<Workspace | null> {
   const [workspace] = await getDb().select().from(workspaces).where(eq(workspaces.id, workspaceId)).limit(1);
   return workspace ?? null;
@@ -181,7 +213,10 @@ export function creationColumns(target: Extract<CreationTarget, { ok: true }>, c
     workspaceId: target.workspaceId,
     createdBy: creatorId,
     ...(target.workspaceId
-      ? { sharedAt: sql`(select ${workspaces.sharedAt} from ${workspaces} where ${workspaces.id} = ${target.workspaceId})` }
+      ? {
+          sharedAt: sql`(select ${workspaces.sharedAt} from ${workspaces} where ${workspaces.id} = ${target.workspaceId})`,
+          ...workspaceSwitchColumnsFromRow(target.workspaceId),
+        }
       : {}),
   } as const;
 }
@@ -246,7 +281,30 @@ export interface WorkspaceSummary {
   editorsCanPush: boolean;
   editorsManageBackend: boolean;
   shareOwnerCredits: boolean;
+  /** Owner's view: anyone besides the owner has ever been invited (moving a
+   *  project in shares it, for good). */
+  everShared: boolean;
+  /** A workspace shared with the viewer: what a project they create there
+   *  may use, on the OWNER's plan. Null for the viewer's own workspaces
+   *  (their own plan applies). */
+  creation: { swift: boolean; managedConvex: boolean; muhkoo: boolean } | null;
   createdAt: string | null;
+}
+
+/** What a project created in `ownerId`'s workspace may use (the server
+ *  re-checks all of it at creation). */
+async function creationCapabilities(ownerId: string): Promise<NonNullable<WorkspaceSummary['creation']>> {
+  const [tier, beta] = await Promise.all([
+    getUserTier(ownerId).catch(() => 'free' as const),
+    isBetaUser(ownerId).catch(() => false),
+  ]);
+  const paid = tier === 'pro' || tier === 'max';
+  return {
+    swift: isSwiftPlatformEnabled() && (beta || paid),
+    managedConvex:
+      isManagedConvexEnabled() && (beta || paid || process.env.ALLOW_CLOUD_CONVEX_FOR_ALL === 'true'),
+    muhkoo: beta,
+  };
 }
 
 /** The viewer's Default first, then their own workspaces (oldest first),
@@ -277,6 +335,11 @@ export async function listWorkspacesForUser(userId: string): Promise<WorkspaceSu
     }
   }
 
+  const sharedOwners = [...new Set(rows.filter((w) => w.ownerId !== userId).map((w) => w.ownerId))];
+  const capabilities = new Map(
+    await Promise.all(sharedOwners.map(async (o) => [o, await creationCapabilities(o)] as const)),
+  );
+
   const summary = (w: Workspace): WorkspaceSummary => {
     const role: WorkspaceRole = w.ownerId === userId ? 'owner' : 'editor';
     return {
@@ -291,6 +354,8 @@ export async function listWorkspacesForUser(userId: string): Promise<WorkspaceSu
       editorsCanPush: w.editorsCanPush,
       editorsManageBackend: w.editorsManageBackend,
       shareOwnerCredits: w.shareOwnerCredits,
+      everShared: role === 'owner' && (w.sharedAt != null || (memberCounts.get(w.id) ?? 0) > 0),
+      creation: role === 'owner' ? null : (capabilities.get(w.ownerId) ?? null),
       createdAt: w.createdAt.toISOString(),
     };
   };
@@ -308,6 +373,8 @@ export async function listWorkspacesForUser(userId: string): Promise<WorkspaceSu
       editorsCanPush: false,
       editorsManageBackend: false,
       shareOwnerCredits: false,
+      everShared: false,
+      creation: null,
       createdAt: null,
     },
     ...owned.map(summary),

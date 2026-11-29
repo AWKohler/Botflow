@@ -5,7 +5,7 @@ import { projects } from '@/db/schema';
 import { eq } from 'drizzle-orm';
 import { isConvexQuotaError, provisionConvexBackend } from '@/lib/convex-platform';
 import { getUserTierAndLimits, isBetaUser } from '@/lib/tier';
-import { countUserConvexProjects, countUserProjects } from '@/lib/usage';
+import { countUserConvexProjects, countUserProjects, projectWithinOwnerLimit } from '@/lib/usage';
 import { creationColumns, resolveCreationTarget } from '@/lib/workspaces';
 import { getUserCredentials, setUserCredentials, type UserCredentials } from '@/lib/user-credentials';
 import { isManagedConvexEnabled, normalizeProjectPlatform, type ProjectPlatform, type BackendType } from '@/lib/project-platform';
@@ -161,9 +161,19 @@ export async function GET(request: Request) {
   // Which workspace, and so who owns the project. A member creating in a
   // shared workspace creates it for the workspace's owner, on the owner's
   // plan: every owner-scoped check below uses ownerId, not userId.
-  const target = await resolveCreationTarget(userId, url.searchParams.get('workspaceId'));
+  const requestedWorkspace = url.searchParams.get('workspaceId');
+  // This route creates a project on a plain GET. Creating one in a workspace
+  // (possibly someone else's, on your credits) must start on Botflow itself,
+  // not from a link or image on another site.
+  if (requestedWorkspace && request.headers.get('sec-fetch-site') === 'cross-site') {
+    return errorRedirect('workspace_not_found');
+  }
+  const target = await resolveCreationTarget(userId, requestedWorkspace);
   if (!target.ok) return errorRedirect(target.code);
   const ownerId = target.ownerId;
+  // Errors about the owner's plan say so (the member can't upgrade it).
+  const planError = (code: string) => (target.onBehalfOfOwner ? `workspace_owner_${code}` : code);
+  let ownerProjectLimit: number | null = null;
   if (target.onBehalfOfOwner) {
     try {
       const [limits, count, beta] = await Promise.all([
@@ -172,6 +182,7 @@ export async function GET(request: Request) {
         isBetaUser(ownerId),
       ]);
       if (!beta && count >= limits.maxProjects) return errorRedirect('workspace_owner_limit');
+      if (!beta) ownerProjectLimit = limits.maxProjects;
     } catch (err) {
       // e.g. the owner's account no longer exists.
       console.error('[start] could not check the workspace owner\'s plan:', err);
@@ -183,9 +194,7 @@ export async function GET(request: Request) {
   // entitlement as the JSON projects API so direct URLs cannot create an
   // unusable Swift project.
   if (platform === 'swift' && !(await canUseSwift(ownerId))) {
-    const errUrl = new URL('/', request.url);
-    errUrl.searchParams.set('error', 'swift_requires_pro');
-    return NextResponse.redirect(errUrl);
+    return errorRedirect(planError('swift_requires_pro'));
   }
 
   try {
@@ -302,14 +311,11 @@ export async function GET(request: Request) {
           backendTypeParam === 'platform' ||
           (managedConvexEnabled && creds.convexBackendPreference === 'platform');
         if (!supportsNoBackend || seedSlug || explicitlyRequestedPlatform) {
-          const errUrl = new URL('/', request.url);
-          errUrl.searchParams.set(
-            'error',
+          return errorRedirect(
             !managedConvexEnabled
               ? 'managed_convex_disabled'
-              : limits.tier === 'free' ? 'convex_requires_pro' : 'convex_limit_reached',
+              : planError(limits.tier === 'free' ? 'convex_requires_pro' : 'convex_limit_reached'),
           );
-          return NextResponse.redirect(errUrl);
         }
         backendType = 'none';
       }
@@ -366,6 +372,14 @@ export async function GET(request: Request) {
           : {}),
       })
       .returning();
+
+    // Parallel creates in someone else's workspace could all pass the count
+    // above; the latest past the owner's limit give their slot back before
+    // anything is provisioned for them.
+    if (ownerProjectLimit !== null && !(await projectWithinOwnerLimit(project.id, ownerId, ownerProjectLimit))) {
+      await db.delete(projects).where(eq(projects.id, project.id));
+      return errorRedirect('workspace_owner_limit');
+    }
 
     if (backendType === 'none') {
       // No backend selected — skip provisioning entirely. The project will use

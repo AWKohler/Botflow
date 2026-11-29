@@ -20,7 +20,7 @@ import {
   SandboxCredentialWriteInProgress,
   secureProjectForSharing,
 } from '@/lib/sandbox-credentials';
-import { DEFAULT_WORKSPACE_ID, checkMoveTarget } from '@/lib/workspaces';
+import { DEFAULT_WORKSPACE_ID, checkMoveTarget, workspaceSwitchColumnsFromRow } from '@/lib/workspaces';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -71,7 +71,20 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   // caller, and the destination still belongs to the project's owner.
   const [moved] = await getDb()
     .update(projects)
-    .set({ workspaceId: target?.id ?? null, updatedAt: new Date() })
+    .set({
+      workspaceId: target?.id ?? null,
+      updatedAt: new Date(),
+      ...(target
+        ? {
+            // If the destination was shared after the check above, the project
+            // is shared from now on too (its sandbox is secured on a member's
+            // first visit). Read in this statement, so no share can slip
+            // between the check and the write.
+            sharedAt: sql`coalesce(${projects.sharedAt}, (select w.shared_at from ${workspaces} w where w.id = ${target.id}))`,
+            ...workspaceSwitchColumnsFromRow(target.id),
+          }
+        : {}),
+    })
     .where(
       and(
         eq(projects.id, id),

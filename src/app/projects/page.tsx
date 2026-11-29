@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { SignedIn, SignedOut, SignInButton } from '@/components/auth';
@@ -84,13 +84,24 @@ export default function ProjectsPage() {
   const [creatingWorkspace, setCreatingWorkspace] = useState(false);
   const [movingId, setMovingId] = useState<string | null>(null);
 
-  // Remembered or linked (?workspace=) selection, once the list is known.
+  // Remembered or linked (?workspace=) selection, applied once the list is
+  // first known (later reloads must not undo a tab the user picked).
+  const appliedInitialSelection = useRef(false);
   useEffect(() => {
-    if (!workspaces) return;
+    if (!workspaces || appliedInitialSelection.current) return;
+    appliedInitialSelection.current = true;
     const fromUrl = new URLSearchParams(window.location.search).get('workspace');
     const wanted = fromUrl ?? readStoredSelection();
     if (wanted && (wanted === SHARED_KEY || workspaces.some((w) => w.id === wanted))) setSelected(wanted);
   }, [workspaces]);
+
+  // A project filed under a workspace the list doesn't have yet (an invite
+  // claimed by the projects request a moment ago): fetch the list again.
+  useEffect(() => {
+    if (!workspaces) return;
+    const known = new Set([...workspaces.map((w) => w.id), SHARED_KEY, DEFAULT_WORKSPACE_ID]);
+    if (projects.some((p) => p.workspaceKey && !known.has(p.workspaceKey))) void reloadWorkspaces();
+  }, [projects, workspaces, reloadWorkspaces]);
 
   const selectWorkspace = (value: string) => {
     setSelected(value);
@@ -98,8 +109,9 @@ export default function ProjectsPage() {
   };
 
   const hasSharedBucket = projects.some((p) => p.workspaceKey === SHARED_KEY);
-  // Workspaces stay out of sight until there is more than one place to show.
-  const showWorkspaces = (workspaces?.length ?? 1) > 1 || hasSharedBucket;
+  // Workspaces stay out of sight until there is a second one. Until the list
+  // has loaded (or if it fails), every project shows, unfiltered.
+  const showWorkspaces = (workspaces?.length ?? 1) > 1;
   // A selection that no longer exists (deleted, left) falls back to Default.
   const current = showWorkspaces
     ? selected === SHARED_KEY
@@ -117,8 +129,26 @@ export default function ProjectsPage() {
     currentWorkspace && !currentWorkspace.isDefault && currentWorkspace.canCreate ? `/?workspace=${currentWorkspace.id}` : '/';
 
   const moveProject = async (project: ProjectRow, target: WorkspaceSummary) => {
-    setMovingId(project.id);
     setOpenMenuId(null);
+    // Moving into a shared workspace shares the project; moving out of one
+    // takes it away from its members. Neither is a quiet change.
+    const from = workspaces?.find((w) => w.id === (project.workspaceKey ?? DEFAULT_WORKSPACE_ID));
+    const warnings: string[] = [];
+    if (target.everShared) {
+      warnings.push(
+        target.memberCount > 0
+          ? `Everyone in ${target.name} (${target.memberCount} ${target.memberCount === 1 ? 'person' : 'people'}) will be able to open and edit it.`
+          : `${target.name} has been shared, so anyone you add to it later will be able to open and edit it.`,
+        'Your ChatGPT plan stops working in this project for good: personal sign-ins can’t live where other people can work.',
+      );
+    }
+    if (from && !from.isDefault && from.memberCount > 0) {
+      warnings.push(`Members of ${from.name} lose access to it.`);
+    }
+    if (warnings.length > 0 && !window.confirm(`Move “${project.name}” to ${target.name}?\n\n${warnings.join('\n\n')}`)) {
+      return;
+    }
+    setMovingId(project.id);
     try {
       const res = await fetch(`/api/projects/${project.id}/move`, {
         method: 'POST',

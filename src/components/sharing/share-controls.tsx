@@ -41,7 +41,8 @@ export interface ActiveCollaborator {
 interface Member {
   id: string;
   userId: string | null;
-  email: string;
+  /** Owner's view only. */
+  email: string | null;
   status: "pending" | "active";
   role: string;
   tokenCapPct: number;
@@ -400,7 +401,7 @@ function SharePopover({
         window.location.assign("/projects");
         return;
       }
-      toast({ title: "Access removed", description: m.email });
+      toast({ title: "Access removed", description: m.email ?? m.name });
       setConfirmingId(null);
       void reload();
     } finally {
@@ -453,7 +454,7 @@ function SharePopover({
         <div className={cn("p-4 max-sm:px-5", phoneSheetBodyClass)}>
         <p className="mb-4 text-[13px] leading-relaxed text-muted max-sm:text-sm">
           {state?.workspace
-            ? `Everyone in the ${state.workspace.name} workspace can work on this project. You can also invite someone to just this project.`
+            ? `Everyone in the ${state.workspace.name} workspace can work on this project.${isOwner ? " You can also invite someone to just this project." : ""}`
             : "Invite collaborators by email. They can prompt their own agents in this project."}
         </p>
 
@@ -557,10 +558,10 @@ function SharePopover({
           )}
           {state?.members.map((m) => (
             <div key={m.id} className="flex items-center gap-2.5 py-1 group">
-              <AvatarDisc id={m.userId ?? m.email} name={m.name} imageUrl={m.imageUrl} size={26} />
+              <AvatarDisc id={m.userId ?? m.email ?? m.id} name={m.name} imageUrl={m.imageUrl} size={26} />
               <span className="min-w-0 flex-1">
                 <span className="block text-sm text-fg truncate">{m.name}</span>
-                {m.name !== m.email && <span className="block text-[11px] text-muted truncate">{m.email}</span>}
+                {m.email && m.name !== m.email && <span className="block text-[11px] text-muted truncate">{m.email}</span>}
               </span>
               <span
                 className={cn(

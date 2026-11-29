@@ -71,6 +71,7 @@ export function WorkspaceDialog({
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmLeave, setConfirmLeave] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
   const isOwner = workspace.role === "owner";
@@ -91,6 +92,7 @@ export function WorkspaceDialog({
     if (!open) return;
     setName(workspace.name);
     setConfirmDelete(false);
+    setConfirmLeave(false);
     void reload();
     if (isOwner) {
       fetch("/api/usage/credits")
@@ -208,7 +210,9 @@ export function WorkspaceDialog({
       title={workspace.name}
       description={
         isOwner
-          ? "People you add can open every project in this workspace and create new ones. Projects stay yours and count toward your plan."
+          ? (detail?.workspace.membersCanCreate ?? workspace.membersCanCreate)
+            ? "People you add can open every project in this workspace and create new ones. Projects stay yours and count toward your plan."
+            : "People you add can open every project in this workspace. Projects stay yours."
           : `${detail?.owner.name ?? workspace.ownerName ?? "The owner"} shared this workspace with you.`
       }
       size="md"
@@ -277,7 +281,8 @@ export function WorkspaceDialog({
             {isOwner && detail?.chatgptOffOnShare && (
               <p className="-mt-1 mb-3 text-[12px] leading-snug text-muted">
                 Sharing turns off your ChatGPT plan for every project in this workspace, for good: personal sign-ins
-                can&apos;t live in a sandbox other people can use. Their GPT models will run on your OpenAI key or plan credits instead.
+                can&apos;t live in a sandbox other people can use. Their GPT models will run on your OpenAI key or plan credits instead,
+                and an agent of yours running in a project stops the first time a member opens it.
               </p>
             )}
 
@@ -418,11 +423,26 @@ export function WorkspaceDialog({
               </Button>
             )
           ) : (
-            me && (
-              <Button size="sm" variant="danger-outline" disabled={removingId === me.id} onClick={() => void remove(me)}>
+            me &&
+            (confirmLeave ? (
+              <div className="rounded-lg border border-danger-border bg-danger-soft px-3 py-3">
+                <p className="text-[13px] leading-snug text-fg">
+                  Leave {workspace.name}? You lose access to its projects until the owner invites you again.
+                </p>
+                <div className="mt-2.5 flex gap-2">
+                  <Button size="sm" variant="danger" disabled={removingId === me.id} onClick={() => void remove(me)}>
+                    {removingId === me.id ? <Loader2 size={14} className="animate-spin" /> : "Leave workspace"}
+                  </Button>
+                  <Button size="sm" variant="secondary" disabled={removingId === me.id} onClick={() => setConfirmLeave(false)}>
+                    Cancel
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <Button size="sm" variant="danger-outline" onClick={() => setConfirmLeave(true)}>
                 Leave workspace
               </Button>
-            )
+            ))
           )}
         </section>
       </div>

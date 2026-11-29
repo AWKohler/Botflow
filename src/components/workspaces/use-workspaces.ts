@@ -17,6 +17,11 @@ export interface WorkspaceSummary {
   editorsCanPush: boolean;
   editorsManageBackend: boolean;
   shareOwnerCredits: boolean;
+  /** Owner's view: anyone else has ever been invited. */
+  everShared: boolean;
+  /** Shared with the viewer: what a project they create there may use, on
+   *  the owner's plan. Null for the viewer's own workspaces. */
+  creation: { swift: boolean; managedConvex: boolean; muhkoo: boolean } | null;
 }
 
 export const DEFAULT_WORKSPACE_ID = "default";

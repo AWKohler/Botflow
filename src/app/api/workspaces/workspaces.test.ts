@@ -15,6 +15,7 @@ import { requireProjectAccess } from '@/lib/project-access';
 
 vi.hoisted(() => {
   process.env.NEXT_PUBLIC_SHARING_ENABLED = 'true';
+  process.env.NEXT_PUBLIC_ALLOW_PERSISTENT_EXP = 'true'; // Swift platform on
 });
 
 const purge = vi.hoisted(() => ({ fn: vi.fn(async (projectId: string) => { void projectId; return { stoppedAgents: 0 }; }) }));
@@ -265,7 +266,22 @@ describe('workspace-wide permissions', () => {
     const res = await callRoute(PATCH, { method: 'PATCH', params: { id: ws.id }, body: { editorsCanPush: true, name: 'Renamed' } });
     expect(res.status).toBe(200);
     expect((await requireProjectAccess(p.id, MEMBER))?.project.editorsCanPush).toBe(true);
-    expect((await project(p.id)).editorsCanPush).toBe(false); // the project's own value is untouched
+    // Copied onto the project too, for code that reads the row directly
+    // (an older deployment still serving during a rollout).
+    expect(await project(p.id)).toMatchObject({ editorsCanPush: true, editorsManageBackend: false });
+  });
+
+  test('a project entering a workspace takes its switches; one created there starts with them', async () => {
+    const ws = await createWorkspace({ ownerId: OWNER, editorsManageBackend: false, editorsCanPush: true });
+    const p = await createProject({ userId: OWNER, editorsManageBackend: true, shareOwnerOauth: true });
+    await signInAs(OWNER);
+    const { POST } = await moveRoute();
+    expect((await callRoute(POST, { method: 'POST', params: { id: p.id }, body: { workspaceId: ws.id } })).status).toBe(200);
+    expect(await project(p.id)).toMatchObject({ editorsManageBackend: false, editorsCanPush: true, shareOwnerOauth: false });
+
+    const create = (await projectsRoute()).POST;
+    const res = await callRoute(create, { method: 'POST', path: '/api/projects', body: { name: 'x', platform: 'sandboxed-web', backendType: 'none', workspaceId: ws.id } });
+    expect(await project((await res.json()).id)).toMatchObject({ editorsCanPush: true, editorsManageBackend: false });
   });
 });
 
@@ -499,6 +515,26 @@ describe('the landing page creation path (/start)', () => {
     expect(await db().select().from(projects)).toHaveLength(0);
   });
 
+  test('a cross-site request naming a workspace is refused', async () => {
+    const ws = await createWorkspace({ ownerId: OWNER });
+    await addWorkspaceMember(ws.id, MEMBER);
+    await signInAs(MEMBER);
+    const { GET } = await import('@/app/start/route');
+    const qs = new URLSearchParams({ platform: 'sandboxed-web', backendType: 'none', workspaceId: ws.id });
+    const res = await callRoute(GET, { path: `/start?${qs}`, headers: { 'sec-fetch-site': 'cross-site' } });
+    expect(res.headers.get('location')).toContain('error=');
+    expect(await db().select().from(projects)).toHaveLength(0);
+  });
+
+  test("a member asking for Swift on a free owner's plan hears about the owner's plan", async () => {
+    await createUser({ id: OWNER });
+    const ws = await createWorkspace({ ownerId: OWNER });
+    await addWorkspaceMember(ws.id, MEMBER);
+    await signInAs(MEMBER, { plan: 'max' });
+    const res = await start({ workspaceId: ws.id, platform: 'swift' });
+    expect(res.headers.get('location')).toContain('error=workspace_owner_swift_requires_pro');
+  });
+
   test('a stranger is sent back with an error and nothing is created', async () => {
     const ws = await createWorkspace({ ownerId: OWNER });
     await signInAs(STRANGER);
@@ -515,5 +551,103 @@ describe('the landing page creation path (/start)', () => {
     const res = await start({ workspaceId: ws.id, backendType: 'user' });
     expect(res.headers.get('location')).toContain('error=workspace_byoc_owner_only');
     expect(await db().select().from(projects)).toHaveLength(0);
+  });
+});
+
+
+describe('round 1 review fixes', () => {
+  test("editors don't see emails or pending invites on a project's share sheet", async () => {
+    const ws = await createWorkspace({ ownerId: OWNER });
+    const p = await createProject({ userId: OWNER, workspaceId: ws.id, sandboxCredentials: 'none' });
+    await addWorkspaceMember(ws.id, MEMBER);
+    const { addMember } = await import('@/test/factories');
+    await addMember(p.id, 'user_contractor', { invitedEmail: 'contractor@example.test' });
+    await addMember(p.id, 'user_pending', { userId: null, status: 'pending', invitedEmail: 'pending@example.test', acceptedAt: null });
+    const { GET } = await import('@/app/api/projects/[id]/members/route');
+
+    await signInAs(MEMBER);
+    const asEditor = await (await callRoute(GET, { params: { id: p.id } })).json();
+    expect(asEditor.members).toHaveLength(1);
+    expect(asEditor.members[0].email).toBeNull();
+    expect(JSON.stringify(asEditor)).not.toContain('@example.test');
+    expect(asEditor.workspace).toMatchObject({ id: ws.id, memberCount: 1 });
+
+    await signInAs(OWNER);
+    const asOwner = await (await callRoute(GET, { params: { id: p.id } })).json();
+    expect(asOwner.members.map((m: { email: string }) => m.email).sort()).toEqual(['contractor@example.test', 'pending@example.test']);
+  });
+
+  test("you can't invite yourself by another of your addresses", async () => {
+    const { addEmail } = await import('@/test/auth');
+    const ws = await createWorkspace({ ownerId: OWNER });
+    await signInAs(OWNER, { plan: 'pro' });
+    await addEmail(OWNER, 'me-too@example.test');
+    const { POST } = await membersRoute();
+    const res = await callRoute(POST, { method: 'POST', params: { id: ws.id }, body: { email: 'me-too@example.test' } });
+    expect(res.status).toBe(400);
+    expect(await db().select().from(workspaceMembers)).toHaveLength(0);
+    const [w] = await db().select().from(workspaces).where(eq(workspaces.id, ws.id));
+    expect(w.sharedAt).toBeNull();
+  });
+
+  test('the workspace list claims pending invites itself', async () => {
+    const ws = await createWorkspace({ ownerId: OWNER, name: 'Invited' });
+    await addWorkspaceMember(ws.id, null as unknown as string, { userId: null, status: 'pending', invitedEmail: 'fresh@example.test', acceptedAt: null });
+    await createUser({ id: 'user_fresh', email: 'fresh@example.test' });
+    await signInAs('user_fresh');
+    const { GET } = await listRoute();
+    const body = await (await callRoute(GET, {})).json();
+    expect(body.workspaces.map((w: { name: string }) => w.name)).toEqual(['Default', 'Invited']);
+  });
+
+  test("a shared workspace reports what can be created in it on the owner's plan", async () => {
+    await createUser({ id: OWNER, plan: 'pro' });
+    const ws = await createWorkspace({ ownerId: OWNER });
+    await addWorkspaceMember(ws.id, MEMBER);
+    await signInAs(MEMBER);
+    const { GET } = await listRoute();
+    const body = await (await callRoute(GET, {})).json();
+    expect(body.workspaces[0].creation).toBeNull();
+    expect(body.workspaces[1].creation).toMatchObject({ muhkoo: false });
+    expect(typeof body.workspaces[1].creation.swift).toBe('boolean');
+  });
+
+  test("an owner's view says whether a workspace has ever been shared", async () => {
+    const quiet = await createWorkspace({ ownerId: OWNER, name: 'Quiet' });
+    const shared = await createWorkspace({ ownerId: OWNER, name: 'Shared' });
+    await addWorkspaceMember(shared.id, MEMBER);
+    await signInAs(OWNER);
+    const { GET } = await listRoute();
+    const body = await (await callRoute(GET, {})).json();
+    const byId = Object.fromEntries(body.workspaces.map((w: { id: string; everShared: boolean }) => [w.id, w.everShared]));
+    expect(byId[quiet.id]).toBe(false);
+    expect(byId[shared.id]).toBe(true);
+  });
+
+  test("parallel member creates can't push the owner past their project limit", async () => {
+    const ws = await createWorkspace({ ownerId: 'user_free_owner' });
+    await createUser({ id: 'user_free_owner' });
+    await createProject({ userId: 'user_free_owner' });
+    await createProject({ userId: 'user_free_owner' });
+    await addWorkspaceMember(ws.id, MEMBER);
+    await signInAs(MEMBER);
+    const { POST } = await projectsRoute();
+    await Promise.all(
+      Array.from({ length: 5 }, () =>
+        callRoute(POST, { method: 'POST', path: '/api/projects', body: { name: 'x', platform: 'sandboxed-web', backendType: 'none', workspaceId: ws.id } }),
+      ),
+    );
+    const owned = (await db().select().from(projects)).filter((p) => p.userId === 'user_free_owner');
+    expect(owned.length).toBeLessThanOrEqual(3);
+  });
+
+  test('the owner sees who created a project even when they belong to nothing else', async () => {
+    await createUser({ id: MEMBER, name: 'Maya Lindholm' });
+    const ws = await createWorkspace({ ownerId: OWNER });
+    await createProject({ userId: OWNER, workspaceId: ws.id, createdBy: MEMBER });
+    await signInAs(OWNER);
+    const { GET } = await projectsRoute();
+    const list = await (await callRoute(GET, {})).json();
+    expect(list[0].createdByName).toBe('Maya Lindholm');
   });
 });

@@ -14,7 +14,7 @@ import {
   resolveCreationTarget,
 } from '@/lib/workspaces';
 import { getUserTierAndLimits, isBetaUser } from '@/lib/tier';
-import { countUserProjects } from '@/lib/usage';
+import { countUserProjects, projectWithinOwnerLimit } from '@/lib/usage';
 import { limitReachedResponse } from '@/lib/plan-response';
 import { isManagedConvexEnabled, normalizeProjectPlatform, normalizeBackendType, type ProjectPlatform, type BackendType } from '@/lib/project-platform';
 import { isModelDisabled, modelDisabledReason, resolveModelId } from '@/lib/agent/models';
@@ -36,7 +36,7 @@ export async function GET() {
     // (shared with them on its own, outside any workspace they belong to).
     const ownedOut = owned.map((p) => ({ ...p, workspaceKey: p.workspaceId ?? DEFAULT_WORKSPACE_ID }));
 
-    if (!SHARING_ENABLED) return NextResponse.json(ownedOut);
+    if (!SHARING_ENABLED) return NextResponse.json(await withCreatorNames(userId, ownedOut));
 
     // Lazy invite claim — fallback for a missed user.created webhook. Cheap
     // when there's nothing pending for this user's emails.
@@ -56,7 +56,9 @@ export async function GET() {
       .select({ projectId: projectMembers.projectId })
       .from(projectMembers)
       .where(and(eq(projectMembers.userId, userId), eq(projectMembers.status, 'active')));
-    if (memberships.length === 0 && workspaceIds.length === 0) return NextResponse.json(ownedOut);
+    if (memberships.length === 0 && workspaceIds.length === 0) {
+      return NextResponse.json(await withCreatorNames(userId, ownedOut));
+    }
 
     const conditions = [];
     if (memberships.length > 0) conditions.push(inArray(projects.id, memberships.map((m) => m.projectId)));
@@ -221,6 +223,24 @@ export async function POST(request: NextRequest) {
         model: resolveModelId(model),
       })
       .returning();
+
+    // Parallel creates can all pass the count above; the latest past the
+    // limit give their slot back.
+    if (!beta && !(await projectWithinOwnerLimit(newProject.id, ownerId, limits.maxProjects))) {
+      await db.delete(projects).where(eq(projects.id, newProject.id));
+      if (target.onBehalfOfOwner) {
+        return NextResponse.json(
+          { error: "This workspace's owner has reached their plan's project limit.", code: 'workspace_owner_limit' },
+          { status: 403 },
+        );
+      }
+      return limitReachedResponse({
+        limitType: 'project_count',
+        current: currentCount,
+        limit: limits.maxProjects,
+        tier: limits.tier,
+      });
+    }
 
     return NextResponse.json(newProject, { status: 201 });
   } catch (err) {

@@ -37,6 +37,28 @@ export async function countUserProjects(userId: string): Promise<number> {
 }
 
 /**
+ * After inserting `projectId` for `ownerId`: is it within `limit`, counting
+ * only the owner's live projects created up to and including it? Count and
+ * insert are separate statements, so parallel creates could each pass a
+ * count taken before any of them landed; checking the rank afterwards lets
+ * the losers delete themselves (the earliest ones keep their slot).
+ */
+export async function projectWithinOwnerLimit(projectId: string, ownerId: string, limit: number): Promise<boolean> {
+  const db = getDb();
+  const result = await db
+    .select({ count: sql<number>`count(*)::int` })
+    .from(projects)
+    .where(
+      and(
+        eq(projects.userId, ownerId),
+        isNull(projects.deletedAt),
+        sql`(${projects.createdAt}, ${projects.id}) <= (select p2.created_at, p2.id from ${projects} p2 where p2.id = ${projectId})`,
+      ),
+    );
+  return (result[0]?.count ?? 0) <= limit;
+}
+
+/**
  * Count active platform-managed Convex projects for a user.
  *
  * Only counts PLATFORM-provisioned backends (backendType = 'platform' with a

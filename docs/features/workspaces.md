@@ -27,8 +27,20 @@ everyone in it can open every project in it and create new ones. Code:
   share switches for every project in the workspace. `requireProjectAccess`
   applies them to the project row it returns, so every route and agent tool
   sees the workspace's values; the per-project switch endpoint refuses (409
-  `managed_by_workspace`) for projects in a workspace. "Share my
+  `managed_by_workspace`) for projects in a workspace. They are also copied
+  onto each project's own columns when they change, when a project moves in
+  and when one is created there, so code that reads the row directly (an
+  older deployment still serving during a rollout) agrees. "Share my
   subscription" is not offered for workspaces.
+- **Limits under concurrency**: count and insert are separate statements, so
+  after inserting, a create checks its rank among the owner's live projects
+  and deletes itself if it landed past the limit (`projectWithinOwnerLimit`).
+- **Landing page**: a workspace shared with you reports what can be created
+  in it on the owner's plan (`creation`), and the landing controls follow it
+  (no bring-your-own-Convex, no Convex sign-in step). `/start` refuses a
+  cross-site request that names a workspace.
+- **Privacy**: only owners see invitees' email addresses and pending
+  invites, on both the workspace and the project share sheet.
 - **Moving**: only a project's owner moves it, and only between workspaces
   they own (a project never changes owner). Workspaces shared with you are
   never a destination.
@@ -45,7 +57,10 @@ A workspace that has ever had a member is **shared, for good**
 - A project created in a shared workspace is shared from birth (its
   `shared_at` is read from the workspace inside the INSERT).
 - Moving a project into a shared workspace secures it first (purges the
-  sandbox, fail-closed), exactly like a project's first invite.
+  sandbox, fail-closed), exactly like a project's first invite, after the
+  owner confirms. The move's own UPDATE also copies the workspace's
+  `shared_at`, so a share that lands between the check and the write still
+  marks the project.
 - Sandboxes aren't purged at invite time (a workspace may hold many):
   `requireProjectAccess` secures each project before a member's first
   request to it, as it already did for projects shared before tracking.
@@ -56,9 +71,9 @@ A workspace that has ever had a member is **shared, for good**
 
 ## UI
 
-- Nothing about workspaces shows until a user has a second one (or a
-  project shared with them on its own): the projects page has one quiet
-  "New workspace" button. With several, it shows tabs (Default, owned,
+- Nothing about workspaces shows until a user has a second one: the
+  projects page has one quiet "New workspace" button (projects shared with
+  them on their own stay in the one list, as before). With several, it shows tabs (Default, owned,
   shared with you, "Shared with you" for one-off shares), a Manage button,
   and "Move to" in a project's menu.
 - The landing page's ghost workspace picker sits under the prompt box and

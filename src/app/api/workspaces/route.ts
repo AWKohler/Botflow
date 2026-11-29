@@ -9,8 +9,11 @@ import { auth, identityClient } from '@/lib/auth/server';
 import { getDb } from '@/db';
 import { workspaces } from '@/db/schema';
 import { enforce, identifierFor } from '@/lib/rate-limit';
+import { SHARING_ENABLED } from '@/lib/feature-flags';
+import { claimPendingInvites, verifiedEmailsForUser } from '@/lib/sharing';
 import {
   MAX_WORKSPACES_PER_USER,
+  claimPendingWorkspaceInvites,
   countOwnedWorkspaces,
   listWorkspacesForUser,
   normalizeWorkspaceName,
@@ -23,6 +26,17 @@ export async function GET() {
   const { userId } = await auth();
   if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   try {
+    // Claim pending invites first, so a workspace someone just invited this
+    // user to is listed (the projects list claims them too).
+    if (SHARING_ENABLED) {
+      try {
+        const emails = await verifiedEmailsForUser(userId);
+        await claimPendingInvites(userId, emails);
+        await claimPendingWorkspaceInvites(userId, emails);
+      } catch {
+        // Best-effort.
+      }
+    }
     const list = await listWorkspacesForUser(userId);
     // Name the owners of workspaces shared with the viewer.
     const ownerIds = [...new Set(list.filter((w) => w.ownerId !== userId).map((w) => w.ownerId))];

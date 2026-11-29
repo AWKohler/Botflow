@@ -10,7 +10,7 @@ import { auth } from '@/lib/auth/server';
 import { getDb } from '@/db';
 import { workspaceMembers } from '@/db/schema';
 import { SHARING_ENABLED } from '@/lib/feature-flags';
-import { getWorkspaceAccess } from '@/lib/workspaces';
+import { getWorkspaceAccess, isWorkspaceId } from '@/lib/workspaces';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -23,6 +23,7 @@ export async function DELETE(
   const { userId } = await auth();
   if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   const { id, memberId } = await params;
+  if (!isWorkspaceId(memberId)) return NextResponse.json({ error: 'Not found' }, { status: 404 });
 
   const access = await getWorkspaceAccess(id, userId);
   if (!access) return NextResponse.json({ error: 'Not found' }, { status: 404 });
