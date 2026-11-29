@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { auth } from '@/lib/auth/server';
 import { setUserCredentials } from '@/lib/user-credentials';
-import { clearRescuedCodexCredentials, withCodexSignInLock } from '@/lib/codex-oauth';
+import { CodexSignInBusyError, clearRescuedCodexCredentials, withCodexSignInLock } from '@/lib/codex-oauth';
 import { enforce, identifierFor } from '@/lib/rate-limit';
 
 export const dynamic = 'force-dynamic';
@@ -43,59 +43,64 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Missing device_auth_id or user_code' }, { status: 400 });
     }
 
-    // Check if device auth has been completed
-    const tokenRes = await fetch('https://auth.openai.com/api/accounts/deviceauth/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ device_auth_id, user_code }),
-    });
+    // The whole redeem-and-save runs under the sign-in lock, so a token
+    // refresh can't save the old sign-in over it, and a busy lock leaves the
+    // code unredeemed: the next check simply tries again.
+    try {
+      return await withCodexSignInLock(userId, async (changing) => {
+        // Check if device auth has been completed
+        const tokenRes = await fetch('https://auth.openai.com/api/accounts/deviceauth/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ device_auth_id, user_code }),
+      });
 
-    if (tokenRes.status === 403 || tokenRes.status === 404) {
-      return NextResponse.json({ status: 'pending' });
-    }
+      if (tokenRes.status === 403 || tokenRes.status === 404) {
+        return NextResponse.json({ status: 'pending' });
+      }
 
-    if (!tokenRes.ok) {
-      return NextResponse.json({ status: 'failed' });
-    }
+      if (!tokenRes.ok) {
+        return NextResponse.json({ status: 'failed' });
+      }
 
-    const tokenData = await tokenRes.json() as {
-      authorization_code: string;
-      code_verifier: string;
-    };
+      const tokenData = await tokenRes.json() as {
+        authorization_code: string;
+        code_verifier: string;
+      };
 
-    // Exchange authorization code for tokens
-    const exchangeRes = await fetch('https://auth.openai.com/oauth/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'authorization_code',
-        code: tokenData.authorization_code,
-        redirect_uri: 'https://auth.openai.com/deviceauth/callback',
-        client_id: CODEX_CLIENT_ID,
-        code_verifier: tokenData.code_verifier,
-      }).toString(),
-    });
+      // Exchange authorization code for tokens
+      const exchangeRes = await fetch('https://auth.openai.com/oauth/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: tokenData.authorization_code,
+          redirect_uri: 'https://auth.openai.com/deviceauth/callback',
+          client_id: CODEX_CLIENT_ID,
+          code_verifier: tokenData.code_verifier,
+        }).toString(),
+      });
 
-    if (!exchangeRes.ok) {
-      const text = await exchangeRes.text();
-      console.error('Codex token exchange failed:', exchangeRes.status, text);
-      return NextResponse.json({ status: 'failed' });
-    }
+      if (!exchangeRes.ok) {
+        const text = await exchangeRes.text();
+        console.error('Codex token exchange failed:', exchangeRes.status, text);
+        return NextResponse.json({ status: 'failed' });
+      }
 
-    const tokens = await exchangeRes.json() as {
-      access_token: string;
-      refresh_token?: string;
-      expires_in?: number;
-      id_token?: string;
-    };
+      const tokens = await exchangeRes.json() as {
+        access_token: string;
+        refresh_token?: string;
+        expires_in?: number;
+        id_token?: string;
+      };
 
-    const accountId = tokens.id_token ? extractAccountId(tokens.id_token) : null;
+      const accountId = tokens.id_token ? extractAccountId(tokens.id_token) : null;
 
-    const expiresAt = tokens.expires_in
-      ? Date.now() + tokens.expires_in * 1000 - 5 * 60 * 1000
-      : null;
+      const expiresAt = tokens.expires_in
+        ? Date.now() + tokens.expires_in * 1000 - 5 * 60 * 1000
+        : null;
 
-    await withCodexSignInLock(userId, async () => {
+      await changing();
       await setUserCredentials(userId, {
         codexOAuthAccessToken: tokens.access_token,
         codexOAuthRefreshToken: tokens.refresh_token ?? null,
@@ -104,9 +109,12 @@ export async function POST(req: NextRequest) {
       });
       // A fresh sign-in replaces any unsaved rotation of the old one.
       await clearRescuedCodexCredentials(userId);
-    });
-
-    return NextResponse.json({ status: 'success' });
+      return NextResponse.json({ status: 'success' });
+      });
+    } catch (e) {
+      if (e instanceof CodexSignInBusyError) return NextResponse.json({ status: 'pending' });
+      throw e;
+    }
   } catch (e) {
     console.error('Codex OAuth poll error:', e);
     return NextResponse.json({ status: 'failed' });

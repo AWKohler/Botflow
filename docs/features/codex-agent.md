@@ -49,16 +49,20 @@ as soon as it has read it, but what actually bounds a copy is this:
   only reach `responses` / `responses/compact`, and it is rate-limited per
   user.
 
-ChatGPT token refresh happens only in the proxy, one per user at a time,
-always decided on the credentials as stored once the lock is held (a refresh
-token is single-use; resending a used one can revoke the sign-in). A
-refreshed pair that can't be saved is kept in Redis for as long as it is
-usable (its expiry plus a day, at most 30 days) and saved by the next request
-that holds the lock; signing in again or disconnecting drops it. Sign-in and
-disconnect also bump a per-user sign-in generation before they write, and a
-refresh saves nothing once it has changed, so even a refresh that outlived
-its lock can't write an old sign-in back. A dead sign-in is caught before the turn starts
-(`codex_reconnect`).
+ChatGPT token refresh happens only in the proxy, one per user at a time
+(a Redis lock), always decided on the credentials as stored once the lock is
+held (a refresh token is single-use; resending a used one can revoke the
+sign-in). The call to OpenAI times out well inside the lock's 30 seconds,
+and a refresh renews the lock before it saves, saving only while it still
+holds it. A refreshed pair that can't be saved is kept in Redis for as
+long as it is usable (its expiry plus a day, at most 30 days) and saved by the
+next request that holds the lock. Sign-in and disconnect take the same lock
+(waiting past its lifetime, otherwise asking the user to try again; they
+never write without it), drop any kept pair, and bump a per-user sign-in
+generation that a refresh checks before saving, as a second line of defence.
+The sign-in screen checks one at a time, and a check that finds the lock
+busy leaves the code unredeemed for the next one. A dead sign-in is caught
+before the turn starts (`codex_reconnect`).
 
 Old sandboxes may still hold real tokens from the OpenCode path: the first
 Codex turn in a project deletes them. Nothing is adopted from the file
@@ -93,9 +97,10 @@ marked experimental, so the version is pinned (`CODEX_VERSION`, override with
   failure the bridge freezes and kills every live process carrying it, plus
   whatever is (or was seen, and is still the same process by its start time)
   below Codex. Stop reaches the bridge as SIGTERM from the shared stop
-  script, which freezes the turn's processes at once (Linux `/proc`;
-  verified in a container with the production stop script and a command
-  started 0.3s before the stop). A normal finish, or a failure Codex reports
+  script; the bridge freezes, looks again and kills the turn's processes
+  before anything else (Linux `/proc`; verified in a container with the
+  production stop script and a command started 0.3s before the stop), then
+  reports what the turn got to. A normal finish, or a failure Codex reports
   itself (a plan limit), only ends Codex, so a dev server the agent started in
   the background keeps running, as with the other agents. A command that
   drops the marker (`env -i`, `sudo`) and is re-parented before a stop

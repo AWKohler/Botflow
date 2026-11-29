@@ -250,7 +250,8 @@ describe("disconnect", () => {
     saves.failing = true;
     await getFreshCodexCredentials(EXPIRED, "u-disc"); // leaves an unsaved rotation
     saves.failing = false;
-    await withCodexSignInLock("u-disc", async () => {
+    await withCodexSignInLock("u-disc", async (changing) => {
+      await changing();
       await clearUserCredentials("u-disc", ["codexOAuthAccessToken", "codexOAuthRefreshToken", "codexOAuthExpiresAt", "codexOAuthAccountId"]);
       await clearRescuedCodexCredentials("u-disc");
     });
@@ -260,27 +261,49 @@ describe("disconnect", () => {
   });
 });
 
-describe("a refresh that outlives its lock", () => {
-  test("can't write the old sign-in back over a disconnect", async () => {
+describe("sign-in changes and refreshes take turns", () => {
+  test("a disconnect waits for a refresh in progress, then wins", async () => {
     const { clearUserCredentials } = await import("@/lib/user-credentials");
     const { clearRescuedCodexCredentials, withCodexSignInLock } = await import("./codex-oauth");
     await createUser({ id: "u-slow" });
     await setUserCredentials("u-slow", EXPIRED);
-    // OpenAI answers only after the disconnect has given up waiting for the lock.
     server.use(
       http.post(TOKEN_URL, async () => {
-        await new Promise((r) => setTimeout(r, 6_500));
+        await new Promise((r) => setTimeout(r, 500));
         return HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 864000 });
       }),
     );
     const refreshing = getFreshCodexCredentials(EXPIRED, "u-slow");
-    await new Promise((r) => setTimeout(r, 200));
-    await withCodexSignInLock("u-slow", async () => {
+    await new Promise((r) => setTimeout(r, 100));
+    await withCodexSignInLock("u-slow", async (changing) => {
+      await changing();
       await clearUserCredentials("u-slow", ["codexOAuthAccessToken", "codexOAuthRefreshToken", "codexOAuthExpiresAt", "codexOAuthAccountId"]);
       await clearRescuedCodexCredentials("u-slow");
     });
-    expect(await refreshing).toBeNull();
+    expect((await refreshing)?.accessToken).toBe("a2");
     expect((await getUserCredentials("u-slow")).codexOAuthAccessToken).toBeNull();
     expect(await getFreshCodexCredentials(EXPIRED, "u-slow")).toBeNull();
-  }, 20_000);
+  });
+
+  test("a refresh that lost its lock saves nothing, and keeps the pair for the next request", async () => {
+    const { redis } = await import("@/lib/redis");
+    await createUser({ id: "u-lost" });
+    await setUserCredentials("u-lost", EXPIRED);
+    const calls = vi.fn();
+    server.use(
+      http.post(TOKEN_URL, async () => {
+        calls();
+        // Meanwhile the lock expired and someone else took it.
+        await redis.set("codex-refresh-lock:u-lost", "someone-else");
+        return HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 864000 });
+      }),
+    );
+    expect((await getFreshCodexCredentials(EXPIRED, "u-lost"))?.accessToken).toBe("a2");
+    expect((await getUserCredentials("u-lost")).codexOAuthAccessToken).toBe("a1");
+    await redis.del("codex-refresh-lock:u-lost");
+    // The next request saves the kept pair without spending the refresh token again.
+    expect((await getFreshCodexCredentials(EXPIRED, "u-lost"))?.accessToken).toBe("a2");
+    expect((await getUserCredentials("u-lost")).codexOAuthAccessToken).toBe("a2");
+    expect(calls).toHaveBeenCalledTimes(1);
+  });
 });

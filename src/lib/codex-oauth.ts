@@ -51,7 +51,8 @@ type RefreshOutcome =
 async function refreshCodexOAuthToken(
   refreshToken: string,
   userId: string,
-  generation: string | null,
+  generation: string | null | typeof UNKNOWN,
+  stillLocked: () => Promise<boolean>,
 ): Promise<RefreshOutcome> {
   let refreshRes: Response;
   try {
@@ -109,6 +110,9 @@ async function refreshCodexOAuthToken(
       await redis.del(rescueKey(userId)).catch(() => {});
       return { kind: "superseded" };
     }
+    // Save only while still holding the lock (sign-in and disconnect need it):
+    // otherwise leave the pair as the unsaved copy, for the next locked request.
+    if (!(await stillLocked())) return { kind: "refreshed", creds: fresh };
     try {
       await setUserCredentials(userId, {
         codexOAuthAccessToken: fresh.accessToken,
@@ -133,13 +137,31 @@ async function refreshCodexOAuthToken(
  */
 const generationKey = (userId: string) => `codex-signin-gen:${userId}`;
 
-async function signInGeneration(userId: string): Promise<string | null> {
-  const value = await redis.get<string | number>(generationKey(userId)).catch(() => null);
-  return value === null || value === undefined ? null : String(value);
+const UNKNOWN = Symbol("unknown");
+
+/** The generation, or UNKNOWN when Redis can't say (after a retry). */
+async function signInGeneration(userId: string): Promise<string | null | typeof UNKNOWN> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const value = await redis.get<string | number>(generationKey(userId));
+      return value === null || value === undefined ? null : String(value);
+    } catch {
+      /* try once more */
+    }
+  }
+  return UNKNOWN;
 }
 
-async function signInChanged(userId: string, noted: string | null): Promise<boolean> {
-  return (await signInGeneration(userId)) !== noted;
+/**
+ * Did a sign-in or disconnect happen since `noted`? An unknown read counts as
+ * "no": sign-in and disconnect only ever run under the refresh lock (which a
+ * save holds), so the generation is a second line of defence, and dropping a
+ * just-rotated pair on a Redis blip would cost the user their sign-in.
+ */
+async function signInChanged(userId: string, noted: string | null | typeof UNKNOWN): Promise<boolean> {
+  const now = await signInGeneration(userId);
+  if (now === UNKNOWN || noted === UNKNOWN) return false;
+  return now !== noted;
 }
 
 /** A refreshed set that could not be saved yet (see refreshCodexOAuthToken).
@@ -201,7 +223,7 @@ export async function getFreshCodexCredentials(
   if (!codexNeedsRefresh(creds.codexOAuthExpiresAt)) return current;
   // (An unsaved rotation, if any, is used and saved under the lock below.)
 
-  const outcome = await withRefreshLock(userId, async () => {
+  const outcome = await withRefreshLock(userId, async (stillLocked) => {
     const generation = await signInGeneration(userId);
     // Whatever we were handed may be stale: read again now that we hold the lock.
     let stored: Awaited<ReturnType<typeof getUserCredentials>>;
@@ -242,7 +264,7 @@ export async function getFreshCodexCredentials(
     }
     if (!codexNeedsRefresh(latest.expiresAt)) return latest;
     if (!latest.refreshToken) return null;
-    return refreshLocked(latest, userId, generation);
+    return refreshLocked(latest, userId, generation, stillLocked);
   });
   // No refresh without the lock: hand back what we have (it may still work,
   // and the next request tries again).
@@ -263,8 +285,12 @@ const LOCK_TIMEOUT = Symbol("lock-timeout");
  * the lock can't be had within ~20s, gives up with LOCK_TIMEOUT rather than
  * refreshing unlocked.
  */
-async function withRefreshLock<T>(userId: string, fn: () => Promise<T>, waitMs = 20_000): Promise<T | typeof LOCK_TIMEOUT> {
-  if (!REDIS_CONFIGURED) return fn();
+async function withRefreshLock<T>(
+  userId: string,
+  fn: (stillLocked: () => Promise<boolean>) => Promise<T>,
+  waitMs = 20_000,
+): Promise<T | typeof LOCK_TIMEOUT> {
+  if (!REDIS_CONFIGURED) return fn(async () => true);
   const key = `codex-refresh-lock:${userId}`;
   const token = randomUUID();
   const deadline = Date.now() + waitMs;
@@ -274,31 +300,55 @@ async function withRefreshLock<T>(userId: string, fn: () => Promise<T>, waitMs =
     if (Date.now() >= deadline) return LOCK_TIMEOUT;
     await new Promise((r) => setTimeout(r, 250));
   }
+  /** Still ours? Renews it if so (a slow refresh outlives the first TTL). */
+  const stillLocked = async () => {
+    const held = await redis.get<string>(key).catch(() => null);
+    if (held !== token) return false;
+    await redis.expire(key, REFRESH_LOCK_TTL_SECONDS).catch(() => {});
+    return true;
+  };
   try {
-    return await fn();
+    return await fn(stillLocked);
   } finally {
     const held = await redis.get<string>(key).catch(() => null);
     if (held === token) await redis.del(key).catch(() => {});
   }
 }
 
+/** The sign-in couldn't be changed right now (a refresh held the lock). */
+export class CodexSignInBusyError extends Error {
+  constructor() {
+    super("Your ChatGPT sign-in is being refreshed right now. Try again in a moment.");
+  }
+}
+
 /**
- * Change the user's ChatGPT sign-in (sign in, disconnect). The sign-in
- * generation is bumped first, so a refresh in flight saves nothing after
- * this; then, ideally under the refresh lock, `fn` writes. The wait for the
- * lock is short (the sign-in screen polls every few seconds): the generation
- * already makes going ahead without it safe. `fn` should also clear the
- * unsaved rotation (clearRescuedCodexCredentials).
+ * Change the user's ChatGPT sign-in (sign in, disconnect) holding the lock
+ * refreshes take, so neither a refresh nor the save of an unsaved rotation
+ * can land in between and write the old sign-in back. Waits past the lock's
+ * lifetime (a refresh renews it only while it is still working); throws
+ * CodexSignInBusyError rather than ever writing unlocked. `fn` calls
+ * `changing()` right before it writes: that bumps the sign-in generation, a
+ * second line of defence against a refresh that outlived its lock. It should
+ * also clear the unsaved rotation (clearRescuedCodexCredentials).
  */
-export async function withCodexSignInLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
-  await redis.incr(generationKey(userId)).catch(() => {});
-  const result = await withRefreshLock(userId, fn, 5_000);
-  return result === LOCK_TIMEOUT ? fn() : result;
+export async function withCodexSignInLock<T>(userId: string, fn: (changing: () => Promise<void>) => Promise<T>): Promise<T> {
+  const changing = async () => {
+    await redis.incr(generationKey(userId)).catch(() => {});
+  };
+  const result = await withRefreshLock(userId, () => fn(changing), (REFRESH_LOCK_TTL_SECONDS + 10) * 1000);
+  if (result === LOCK_TIMEOUT) throw new CodexSignInBusyError();
+  return result;
 }
 
 /** Refresh `latest` (caller holds the lock and has just read it). */
-async function refreshLocked(latest: FreshCodexCreds, userId: string, generation: string | null): Promise<FreshCodexCreds | null> {
-  const outcome = await refreshCodexOAuthToken(latest.refreshToken!, userId, generation);
+async function refreshLocked(
+  latest: FreshCodexCreds,
+  userId: string,
+  generation: string | null | typeof UNKNOWN,
+  stillLocked: () => Promise<boolean>,
+): Promise<FreshCodexCreds | null> {
+  const outcome = await refreshCodexOAuthToken(latest.refreshToken!, userId, generation, stillLocked);
   if (outcome.kind === "refreshed") return outcome.creds;
   if (outcome.kind === "superseded") return null;
   if (outcome.kind === "transient") return latest;

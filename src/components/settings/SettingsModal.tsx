@@ -230,7 +230,14 @@ export function SettingsModal({ open, onClose, defaultTab = 'usage', workspaceCo
   // Codex device auth polling
   useEffect(() => {
     if (codexOAuthStep !== 'polling' || !codexDeviceAuthId || !codexUserCode) return;
+    // One check at a time: a slow check (saving the sign-in can wait on a
+    // token refresh in progress) must not be overtaken by the next, which
+    // would redeem the same code again and report a failure.
+    let inFlight = false;
+    let done = false;
     const interval = setInterval(async () => {
+      if (inFlight || done) return;
+      inFlight = true;
       try {
         const res = await fetch('/api/oauth/codex/poll', {
           method: 'POST',
@@ -239,16 +246,20 @@ export function SettingsModal({ open, onClose, defaultTab = 'usage', workspaceCo
         });
         const data = await res.json();
         if (data.status === 'success') {
+          done = true;
           setCodexOAuthStep('success');
           setHasCodexOAuth(true);
           toast({ title: 'ChatGPT connected', description: 'GPT-5.3 Codex will now use your ChatGPT subscription.' });
         } else if (data.status === 'failed') {
+          done = true;
           setCodexOAuthStep('idle');
           toast({ title: 'Auth failed', description: 'Device authorization failed. Please try again.' });
         }
         // 'pending' — keep polling
       } catch {
         // ignore network errors, keep polling
+      } finally {
+        inFlight = false;
       }
     }, codexPollInterval * 1000);
     return () => clearInterval(interval);

@@ -26,7 +26,9 @@
  *    sandbox) a fresh thread starts and is given the prior conversation.
  *  - Steering is `turn/steer` on the active turn; the steer's user-message
  *    item (matched by clientUserMessageId) is where it lands in the transcript.
- *  - Stop: the abort sentinel or SIGTERM sends `turn/interrupt`.
+ *  - Stop: the abort sentinel sends `turn/interrupt` and the turn ends as
+ *    Codex reports it; SIGTERM (the shared stop script) freezes and kills
+ *    everything the turn started at once, then reports the turn stopped.
  *  - Streaming deltas (agent text, reasoning, command output) are coalesced
  *    per item, at most one event every 60 ms, so the event file (replayed
  *    from the start on every reattach) stays small.
@@ -38,7 +40,7 @@
 import { CHECKPOINT_LIB_SOURCE } from "../checkpoints/script";
 import { STEER_LIB_SOURCE } from "../steer-script";
 
-export const CODEX_SCRIPTS_VERSION = "5";
+export const CODEX_SCRIPTS_VERSION = "6";
 
 export const CODEX_BRIDGE_SOURCE = `#!/usr/bin/env node
 /* eslint-disable */
@@ -333,18 +335,36 @@ function markedProcesses() {
   return out;
 }
 
-/** The processes below "root" right now. */
-function liveDescendants(root) {
-  let table;
+/** pid -> parent pid for every process: /proc on Linux, else ps. */
+function parentTable() {
+  const pairs = [];
+  if (existsSync("/proc/self/stat")) {
+    let entries = [];
+    try { entries = readdirSync("/proc"); } catch { return pairs; }
+    for (const name of entries) {
+      if (!/^\\d+$/.test(name)) continue;
+      try {
+        const stat = readFileSync("/proc/" + name + "/stat", "latin1");
+        pairs.push([Number(name), Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1])]);
+      } catch { /* gone */ }
+    }
+    return pairs;
+  }
+  let table = "";
   try {
     table = execFileSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8", timeout: 5000 });
-  } catch { return []; }
-  const children = new Map();
+  } catch { return pairs; }
   for (const line of table.split("\\n")) {
     const parts = line.trim().split(/\\s+/);
-    if (parts.length < 2) continue;
-    const pid = Number(parts[0]);
-    const ppid = Number(parts[1]);
+    if (parts.length >= 2) pairs.push([Number(parts[0]), Number(parts[1])]);
+  }
+  return pairs;
+}
+
+/** The processes below "root" right now. */
+function liveDescendants(root) {
+  const children = new Map();
+  for (const [pid, ppid] of parentTable()) {
     if (!children.has(ppid)) children.set(ppid, []);
     children.get(ppid).push(pid);
   }
@@ -375,8 +395,9 @@ const tracked = new Map();
 let serverExited = false;
 function trackProcesses() {
   if (!server || serverExited || !server.pid || !existsSync("/proc/self/stat")) return;
+  // Forget what has ended (or whose pid now belongs to another process).
+  for (const [pid, started] of tracked) if (startTimeOf(pid) !== started) tracked.delete(pid);
   for (const pid of liveDescendants(server.pid)) {
-    if (tracked.has(pid)) continue;
     const started = startTimeOf(pid);
     if (started) tracked.set(pid, started);
   }
@@ -404,7 +425,10 @@ let killed = false;
 /** Freeze everything this turn started, then look again until nothing new
  *  appears: a process can't fork away between the look and the kill. */
 function freezeTurn() {
-  if (server && server.pid && !serverExited) { try { process.kill(-server.pid, "SIGSTOP"); } catch {} }
+  // Codex's process group outlives Codex while anything in it runs (and its
+  // id can't be reused until it is empty), so it is signalled even after
+  // Codex has exited.
+  if (server && server.pid) { try { process.kill(-server.pid, "SIGSTOP"); } catch {} }
   for (let round = 0; round < 3; round++) {
     let added = 0;
     for (const pid of processesOfThisTurn()) {
@@ -421,10 +445,10 @@ function killServer(sweep) {
   if (!server || killed) return;
   killed = true;
   if (sweep) freezeTurn();
-  // Codex's own group; never a pid Node has already reaped (it could be reused).
-  if (server.pid && !serverExited) {
-    try { process.kill(-server.pid, "SIGKILL"); } catch { try { server.kill("SIGKILL"); } catch {} }
-  }
+  // Codex's own group (see freezeTurn); Codex itself only while Node hasn't
+  // reaped it (a reaped pid could be reused).
+  if (server.pid) { try { process.kill(-server.pid, "SIGKILL"); } catch {} }
+  if (server.pid && !serverExited) { try { server.kill("SIGKILL"); } catch {} }
   for (const pid of frozen) { try { process.kill(pid, "SIGKILL"); } catch {} }
 }
 process.on("exit", () => {
@@ -660,15 +684,15 @@ process.on("SIGTERM", () => {
   if (stopRequested || finished) return;
   stopRequested = true;
   sweepOnExit = true;
-  // Stop everything this turn started right away, while Codex is likely
-  // still there to be looked under (the stop script may be signalling it
-  // too); the kill follows below.
-  try { freezeTurn(); } catch {}
+  // End everything this turn started first, while Codex is likely still
+  // there to be looked under (the stop script may be signalling it too):
+  // freeze, look again, kill. Then report what the turn got to.
+  try { killServer(true); } catch {}
   try { flushDeltas(); } catch {}
   try { settleSteers(); } catch {}
   try { emitTurnSummary(true); } catch {}
   try { emit({ type: "error", error: "Turn stopped (superseded by a new turn or stopped by the user)." }); } catch {}
-  setTimeout(() => { killServer(true); process.exit(1); }, 1000);
+  setTimeout(() => process.exit(1), 1000);
   notifyTurnFinished();
 });
 
