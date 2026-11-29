@@ -134,8 +134,8 @@ export type OpenCodeCredMode = "byok" | "codex-oauth" | null;
 /**
  * Which CREDENTIAL MODE an OpenCode turn runs in — no longer an eligibility
  * gate (with the LLM proxy, eligibility is just flag + sandbox platform):
- *   "codex-oauth" — ChatGPT-plan OAuth (the documented stay-in-sandbox
- *                   exception; real tokens, no proxy).
+ *   "codex-oauth" — ChatGPT-plan OAuth. deriveAgentBackend routes these
+ *                   turns to the Codex agent, never to OpenCode.
  *   "byok"        — the user's own provider key, injected by the proxy.
  *   null          — platform mode: the platform's server key, injected by
  *                   the proxy, billed per request.

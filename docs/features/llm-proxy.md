@@ -18,7 +18,7 @@ Botflow agent's retirement (see multi-agent-threads.md, Phase 0).
 | Anthropic + Claude OAuth | Claude Code | oauth | bfap_ token (credentials.json, far-future expiry so the CLI never self-refreshes) |
 | Anthropic + BYOK key | Claude Code | byok | bfap_ token (`ANTHROPIC_API_KEY`) |
 | Anthropic + no personal creds (paid tier) | OpenCode | platform | bfap_ token (auth.json `anthropic` entry) |
-| OpenAI + ChatGPT/Codex OAuth | OpenCode | — | **real Codex tokens** (the one documented exception, below) |
+| OpenAI + ChatGPT/Codex OAuth | Codex | oauth | bfap_ token (`BOTFLOW_LLM_TOKEN`, Codex's custom-provider key); the proxy adds the ChatGPT token + account id |
 | Any other model + BYOK key | OpenCode | byok | bfap_ token (auth.json) |
 | Any other model, no personal creds | OpenCode | platform | bfap_ token (auth.json) |
 | Anything, tier below the model's platform requirement | — | — | not runnable (`tier_too_low`; picker hides) |
@@ -27,17 +27,14 @@ Botflow agent's retirement (see multi-agent-threads.md, Phase 0).
 proxy; opencode also pins `small_model` to the turn's model so title-gen
 calls stay priced/allowlisted.
 
-### The Codex exception
-opencode 1.17.13's ChatGPT-plan plugin hardcodes its endpoint (the
-`codexApiEndpoint` option is not wireable from config) and SELF-REFRESHES
-against auth.openai.com — a proxy token in its auth slot would be sent to
-OpenAI's token endpoint. So Codex OAuth tokens stay in-sandbox for now:
-the user's own account, exposure limited to their own future co-tenants.
-**Pre-sharing-GA blocker.** When upstream makes the endpoint wireable, add a
-`codex` entry to `LLM_PROXY_PROVIDERS` (upstream
-`https://chatgpt.com/backend-api/codex`, bearer + ChatGPT-Account-Id header
-injection via `getFreshCodexAccessToken`) and swap `writeOpenCodeAuth` to a
-token — nothing else changes.
+### ChatGPT plans (Codex)
+ChatGPT-plan turns run on the Codex CLI (see codex-agent.md), configured with
+a custom model provider pointed at `/api/internal/llm-proxy/codex`. The
+`codex` provider (upstream `https://chatgpt.com/backend-api/codex`, paths
+`responses` and `responses/compact`, oauth only) refreshes the user's ChatGPT
+token server-side under a per-user lock and adds it with the
+`chatgpt-account-id` header. This retired the old exception, where
+OpenCode held real Codex tokens in the sandbox.
 
 ## Token lifecycle
 `src/lib/agent/llm-proxy/token.ts`: `bfap_<32B>` bound in Redis to

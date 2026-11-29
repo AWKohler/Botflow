@@ -360,6 +360,73 @@ function resetFromBody(body: string | undefined): string | undefined {
   return undefined;
 }
 
+/* --------------------------------- Codex --------------------------------- */
+
+/** What the Codex bridge forwards from a failed turn (app-server TurnError). */
+export interface CodexErrorInfo {
+  message: string;
+  /** Codex's error code: a string ("usageLimitExceeded") or an object
+   *  ({ httpConnectionFailed: { httpStatusCode } }). */
+  codexErrorInfo?: unknown;
+  additionalDetails?: string;
+  /** The plan's last rate-limit snapshot (account/rateLimits/updated). */
+  rateLimits?: {
+    primary?: { resetsAt?: number | null; usedPercent?: number } | null;
+    secondary?: { resetsAt?: number | null; usedPercent?: number } | null;
+  } | null;
+}
+
+const CODEX_STATUS: Record<string, number> = {
+  rateLimitExceeded: 429,
+  contextWindowExceeded: 413,
+  unauthorized: 401,
+  serverOverloaded: 529,
+  internalServerError: 500,
+  badRequest: 400,
+  modelNotFound: 404,
+};
+
+/** Classify a failed Codex turn from its error code, not its text. */
+export function failureFromCodexError(error: CodexErrorInfo, ctx?: FailureContext): AgentFailure {
+  const raw = [error.message, error.additionalDetails].filter(Boolean).join("\n").trim() || "Unknown error";
+  const code = error.codexErrorInfo;
+  if (code === "usageLimitExceeded" || code === "sessionBudgetExceeded") {
+    return limitFailure(ctx, { resetAt: codexResetAt(error.rateLimits), raw });
+  }
+  if (typeof code === "string" && CODEX_STATUS[code]) return failureFromText(raw, ctx, CODEX_STATUS[code]);
+  if (code && typeof code === "object") {
+    // { httpConnectionFailed | responseStreamConnectionFailed | ...: { httpStatusCode } }
+    const inner = Object.values(code as Record<string, unknown>)[0] as { httpStatusCode?: unknown } | undefined;
+    const status = typeof inner?.httpStatusCode === "number" ? inner.httpStatusCode : null;
+    return failureFromText(raw, ctx, status);
+  }
+  return failureFromText(raw, ctx);
+}
+
+/** The latest reset among the windows that are full (epoch seconds → ISO). */
+function codexResetAt(limits: CodexErrorInfo["rateLimits"]): string | undefined {
+  const windows = [limits?.primary, limits?.secondary].filter(
+    (w): w is { resetsAt?: number | null; usedPercent?: number } => Boolean(w && typeof w.resetsAt === "number"),
+  );
+  const full = windows.filter((w) => (w.usedPercent ?? 0) >= 100);
+  const pick = (full.length > 0 ? full : windows).map((w) => w.resetsAt as number);
+  return pick.length > 0 ? isoFromEpochSeconds(Math.max(...pick)) : undefined;
+}
+
+/** A Codex `error` notification that it will retry by itself. */
+export function retryFromCodexError(error: { message?: string; codexErrorInfo?: unknown } | null | undefined): AgentRetry {
+  const code = error?.codexErrorInfo;
+  const reason =
+    code === "rateLimitExceeded"
+      ? "rate limited"
+      : code === "serverOverloaded"
+        ? "overloaded"
+        : code && typeof code === "object"
+          ? "connection lost"
+          : "temporary error";
+  return { attempt: 1, maxAttempts: null, delayMs: null, reason };
+}
+
 /** What the OpenCode bridge forwards from `session.status` type `retry`. */
 export interface OpenCodeRetryStatus {
   attempt?: number;

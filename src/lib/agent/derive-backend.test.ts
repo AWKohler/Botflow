@@ -31,7 +31,7 @@ async function load() {
 }
 
 describe("deriveAgentBackend — non-Anthropic models", () => {
-  test("openai model + Codex OAuth → opencode (codex_oauth_opencode)", async () => {
+  test("openai model + Codex OAuth → Codex (codex_oauth_codex)", async () => {
     const { deriveAgentBackend } = await load();
     const out = deriveAgentBackend({
       model: "gpt-6.2-sol",
@@ -39,10 +39,23 @@ describe("deriveAgentBackend — non-Anthropic models", () => {
       creds: { ...NO_CREDS, hasCodexOAuth: true },
     });
     assert.deepEqual(out, {
-      backend: "opencode",
+      backend: "codex",
       runnable: true,
-      reason: "codex_oauth_opencode",
+      reason: "codex_oauth_codex",
     });
+  });
+
+  test("ChatGPT sign-in wins over an OpenAI key, on any tier", async () => {
+    const { deriveAgentBackend } = await load();
+    for (const tier of ["free", "pro", "max"] as const) {
+      const out = deriveAgentBackend({
+        model: "gpt-6.2-sol",
+        platform: "sandboxed-web",
+        creds: { ...NO_CREDS, hasCodexOAuth: true, hasOpenAIKey: true },
+        tier,
+      });
+      assert.equal(out.backend, "codex");
+    }
   });
 
   test("openai model + OpenAI BYOK only → opencode (byok_opencode)", async () => {
@@ -208,7 +221,7 @@ describe("deriveAgentBackend — Anthropic tree", () => {
 });
 
 describe("deriveAgentBackend — only in-sandbox agents", () => {
-  test("every model × cred × tier × platform combination yields claude-code or opencode", async () => {
+  test("every model × cred × tier × platform combination yields one of the in-sandbox agents", async () => {
     const { deriveAgentBackend } = await load();
     const { MODEL_CONFIGS } = await import("./models");
     const credSets = [
@@ -224,7 +237,7 @@ describe("deriveAgentBackend — only in-sandbox agents", () => {
           for (const platform of ["sandboxed-web", "swift", "web", null]) {
             const out = deriveAgentBackend({ model, platform, creds, tier });
             assert.ok(
-              out.backend === "claude-code" || out.backend === "opencode",
+              out.backend === "claude-code" || out.backend === "opencode" || out.backend === "codex",
               `${model}/${platform}/${tier} → ${out.backend}`,
             );
           }
@@ -237,7 +250,8 @@ describe("deriveAgentBackend — only in-sandbox agents", () => {
 describe("describeDerivation — copy", () => {
   test("opencode + claude-code reasons carry their agent branding", async () => {
     const { describeDerivation } = await load();
-    assert.match(describeDerivation("codex_oauth_opencode").title, /OpenCode/);
+    assert.match(describeDerivation("codex_oauth_codex").title, /Codex/);
+    assert.match(describeDerivation("codex_oauth_codex").body, /never enters the sandbox/);
     assert.match(describeDerivation("byok_opencode").title, /OpenCode/);
     assert.match(describeDerivation("platform_key_opencode").body, /OpenCode/);
     assert.match(describeDerivation("byok_claude_code").title, /Claude Code/);
@@ -249,45 +263,10 @@ describe("describeDerivation — copy", () => {
   });
 });
 
-describe("deriveAgentBackend — shared project blocks ChatGPT (Codex) sign-in", () => {
-  test("Codex only, paid tier → plan credits, and says why", async () => {
-    const { deriveAgentBackend } = await load();
-    const out = deriveAgentBackend({
-      model: "gpt-6.2-sol",
-      platform: "sandboxed-web",
-      creds: { ...NO_CREDS, hasCodexOAuth: true },
-      tier: "pro",
-      codexBlocked: true,
-    });
-    assert.deepEqual(out, { backend: "opencode", runnable: true, reason: "codex_blocked_platform" });
-  });
-
-  test("Codex + OpenAI key → the key, and says why", async () => {
-    const { deriveAgentBackend } = await load();
-    const out = deriveAgentBackend({
-      model: "gpt-6.2-sol",
-      platform: "sandboxed-web",
-      creds: { ...NO_CREDS, hasCodexOAuth: true, hasOpenAIKey: true },
-      codexBlocked: true,
-    });
-    assert.deepEqual(out, { backend: "opencode", runnable: true, reason: "codex_blocked_byok" });
-  });
-
-  test("Codex only, tier too low for platform → not runnable, with the shared-project reason", async () => {
-    const { deriveAgentBackend, describeDerivation } = await load();
-    const out = deriveAgentBackend({
-      model: "gpt-6.2-sol",
-      platform: "sandboxed-web",
-      creds: { ...NO_CREDS, hasCodexOAuth: true },
-      tier: "free",
-      codexBlocked: true,
-    });
-    assert.equal(out.runnable, false);
-    assert.equal(out.reason, "codex_blocked_unavailable");
-    assert.match(describeDerivation(out.reason).body, /shared project/);
-  });
-
-  test("never derives codex_oauth_opencode when blocked", async () => {
+describe("deriveAgentBackend — shared projects keep the ChatGPT plan", () => {
+  // ChatGPT sign-in no longer puts a token in the sandbox (Codex runs through
+  // the LLM proxy), so a shared project derives exactly like any other.
+  test("Codex sign-in on a shared project still runs on Codex", async () => {
     const { deriveAgentBackend } = await load();
     for (const tier of ["free", "pro", "max"] as const) {
       const out = deriveAgentBackend({
@@ -297,23 +276,26 @@ describe("deriveAgentBackend — shared project blocks ChatGPT (Codex) sign-in",
         tier,
         codexBlocked: true,
       });
-      assert.notEqual(out.reason, "codex_oauth_opencode");
+      assert.deepEqual(out, { backend: "codex", runnable: true, reason: "codex_oauth_codex" });
     }
   });
 
-  test("blocking is a no-op for users without Codex sign-in", async () => {
+  test("never derives a retired codex_blocked_* reason", async () => {
     const { deriveAgentBackend } = await load();
-    const out = deriveAgentBackend({
-      model: "gpt-6.2-sol",
-      platform: "sandboxed-web",
-      creds: { ...NO_CREDS, hasOpenAIKey: true },
-      codexBlocked: true,
-    });
-    assert.equal(out.reason, "byok_opencode");
+    for (const creds of [{ hasCodexOAuth: true }, { hasCodexOAuth: true, hasOpenAIKey: true }, { hasOpenAIKey: true }]) {
+      const out = deriveAgentBackend({
+        model: "gpt-6.2-sol",
+        platform: "sandboxed-web",
+        creds: { ...NO_CREDS, ...creds },
+        tier: "free",
+        codexBlocked: true,
+      });
+      assert.doesNotMatch(out.reason, /^codex_blocked_/);
+    }
   });
 });
 
-describe("deriveAgentBackend — Codex block only affects models that would use Codex", () => {
+describe("deriveAgentBackend — other providers ignore ChatGPT sign-in", () => {
   test("Gemini on a Google key in a shared project keeps its normal reason", async () => {
     const { deriveAgentBackend } = await load();
     const out = deriveAgentBackend({

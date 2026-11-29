@@ -169,3 +169,33 @@ describe("getFreshCodexCredentials", () => {
     ).toBeNull();
   });
 });
+
+describe("refresh lock", () => {
+  test("parallel requests with an expiring token refresh it once", async () => {
+    const USER_ID = "user_lock";
+    await createUser({ id: USER_ID });
+    await setUserCredentials(USER_ID, EXPIRED);
+    let refreshes = 0;
+    server.use(
+      http.post(TOKEN_URL, async () => {
+        refreshes += 1;
+        await new Promise((r) => setTimeout(r, 50));
+        return HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 3600 });
+      }),
+    );
+    const results = await Promise.all(
+      Array.from({ length: 4 }, async () => getFreshCodexCredentials(await getUserCredentials(USER_ID), USER_ID)),
+    );
+    expect(refreshes).toBe(1);
+    expect(results.every((r) => r?.accessToken === "a2" && r.refreshToken === "r2")).toBe(true);
+  });
+});
+
+describe("chatgptAccountId", () => {
+  test("reads the account id claim from an access token", async () => {
+    const { chatgptAccountId } = await import("./codex-oauth");
+    const payload = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct_9" } })).toString("base64url");
+    expect(chatgptAccountId(`x.${payload}.y`)).toBe("acct_9");
+    expect(chatgptAccountId("not-a-jwt")).toBeNull();
+  });
+});

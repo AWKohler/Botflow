@@ -1,15 +1,14 @@
 /**
  * Codex (ChatGPT-plan) OAuth helpers — refresh + access-token resolution.
  *
- * Used by /api/agent/opencode (OpenCode subprocess path) and the LLM proxy.
- * OpenCode writes the access token into ~/.local/share/opencode/auth.json
- * inside the sandbox, where the opencode binary uses it directly (the one
- * credential the proxy doesn't front).
+ * Used by the LLM proxy (/api/internal/llm-proxy/codex), which adds the
+ * user's ChatGPT access token to the Codex CLI's requests server-side: the
+ * token never enters a sandbox.
  *
- * The client id is OpenAI's public Codex client — the same one OpenCode's
- * native ChatGPT-plan auth uses, which is what makes our stored tokens
- * drop-in compatible with OpenCode's auth.json.
+ * The client id is OpenAI's public Codex client.
  */
+import { randomUUID } from "node:crypto";
+import { REDIS_CONFIGURED, redis } from "@/lib/redis";
 import {
   getUserCredentials,
   invalidateCredentialsCache,
@@ -142,6 +141,64 @@ export async function getFreshCodexCredentials(
   if (!codexNeedsRefresh(creds.codexOAuthExpiresAt)) return current;
   if (!creds.codexOAuthRefreshToken) return null;
 
+  // One refresh per user at a time. The proxy asks on every request, and two
+  // refreshes with the same (single-use) refresh token make OpenAI reject the
+  // second as reuse, which can revoke the sign-in.
+  return withRefreshLock(userId, async (waited) => {
+    if (waited) {
+      // Someone else may have refreshed while we waited: use their set.
+      await invalidateCredentialsCache(userId);
+      const stored = await getUserCredentials(userId);
+      if (stored.codexOAuthAccessToken && !codexNeedsRefresh(stored.codexOAuthExpiresAt)) {
+        return {
+          accessToken: stored.codexOAuthAccessToken,
+          refreshToken: stored.codexOAuthRefreshToken,
+          expiresAt: stored.codexOAuthExpiresAt,
+        };
+      }
+      if (stored.codexOAuthRefreshToken && stored.codexOAuthRefreshToken !== creds.codexOAuthRefreshToken) {
+        creds = { ...creds, codexOAuthRefreshToken: stored.codexOAuthRefreshToken };
+      }
+    }
+    return refreshLocked(creds, current, userId);
+  });
+}
+
+const REFRESH_LOCK_TTL_SECONDS = 30;
+
+/**
+ * Run `fn` holding the user's refresh lock. `waited` tells it another holder
+ * came first. Without Redis (local dev) there is no lock, and when the lock
+ * can't be had within ~20s the refresh goes ahead anyway: a stuck lock must
+ * not stall every turn.
+ */
+async function withRefreshLock<T>(userId: string, fn: (waited: boolean) => Promise<T>): Promise<T> {
+  if (!REDIS_CONFIGURED) return fn(false);
+  const key = `codex-refresh-lock:${userId}`;
+  const token = randomUUID();
+  let waited = false;
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    const got = await redis.set(key, token, { nx: true, ex: REFRESH_LOCK_TTL_SECONDS }).catch(() => null);
+    if (got === "OK") break;
+    waited = true;
+    if (Date.now() >= deadline) return fn(true);
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  try {
+    return await fn(waited);
+  } finally {
+    const held = await redis.get<string>(key).catch(() => null);
+    if (held === token) await redis.del(key).catch(() => {});
+  }
+}
+
+async function refreshLocked(
+  creds: CodexOAuthCreds,
+  current: FreshCodexCreds,
+  userId: string,
+): Promise<FreshCodexCreds | null> {
+  if (!creds.codexOAuthRefreshToken) return null;
   const outcome = await refreshCodexOAuthToken(creds.codexOAuthRefreshToken, userId);
   if (outcome.kind === "refreshed") return outcome.creds;
   if (outcome.kind === "transient") return current;
@@ -163,6 +220,24 @@ export async function getFreshCodexCredentials(
     };
   }
   return null;
+}
+
+/**
+ * The ChatGPT account id an access token belongs to (its
+ * `https://api.openai.com/auth`.`chatgpt_account_id` claim), for sign-ins
+ * stored before the account id was saved separately. Not verified: it only
+ * names the account to OpenAI, which checks it against the token itself.
+ */
+export function chatgptAccountId(accessToken: string): string | null {
+  const payload = accessToken.split(".")[1];
+  if (!payload) return null;
+  try {
+    const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as Record<string, unknown>;
+    const auth = claims["https://api.openai.com/auth"] as { chatgpt_account_id?: unknown } | undefined;
+    return typeof auth?.chatgpt_account_id === "string" ? auth.chatgpt_account_id : null;
+  } catch {
+    return null;
+  }
 }
 
 /**

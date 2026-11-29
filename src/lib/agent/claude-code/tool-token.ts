@@ -29,7 +29,7 @@ export interface ToolTokenBinding {
   /** The turn this token belongs to. */
   turnId?: string;
   /** Which bridge runs the turn — picks the translator for the end-of-turn save. */
-  backend?: "claude-code" | "opencode";
+  backend?: "claude-code" | "opencode" | "codex";
   /** The thread's conversation segment when the turn started. */
   segmentId?: string;
 }

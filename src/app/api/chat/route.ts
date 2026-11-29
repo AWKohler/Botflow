@@ -8,6 +8,7 @@ import { auth } from '@/lib/auth/server';
 import { ensureThreadSegment, resolveThread, threadModel } from '@/lib/agent/threads';
 import { clearClaudeCodeSessionId } from '@/lib/agent/claude-code/session-store';
 import { clearOpenCodeSessionId } from '@/lib/agent/opencode/session-store';
+import { clearCodexSessionId } from '@/lib/agent/codex/session-store';
 import { clearUndoRecord, notRolledBack } from '@/lib/agent/checkpoints/undo-store';
 
 // Chat endpoints are IO-bound and may stream/persist large payloads; extend limits
@@ -161,6 +162,7 @@ export async function DELETE(req: NextRequest) {
     await Promise.all([
       clearClaudeCodeSessionId(thread.id).catch(() => {}),
       clearOpenCodeSessionId(thread.id).catch(() => {}),
+      clearCodexSessionId(thread.id).catch(() => {}),
       clearUndoRecord(thread.id).catch(() => {}),
     ]);
     return NextResponse.json({ ok: true, threadId: thread.id, currentSegmentId: newSegmentId });

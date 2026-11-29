@@ -49,7 +49,7 @@ describe("provider registry", () => {
   test("isLlmProxyProvider accepts registry keys and rejects junk", () => {
     assert.equal(isLlmProxyProvider("anthropic"), true);
     assert.equal(isLlmProxyProvider("google"), true);
-    assert.equal(isLlmProxyProvider("codex"), false); // documented exception — no entry
+    assert.equal(isLlmProxyProvider("codex"), true); // ChatGPT plan, for the Codex CLI
     assert.equal(isLlmProxyProvider("__proto__"), false);
   });
 

@@ -44,7 +44,7 @@ export interface ThreadSummary {
   /** The live turn, so viewers who didn't start it can follow it. */
   liveTurnId: string | null;
   /** Which agent is running the live turn (decides what the panel offers). */
-  liveBackend: "claude-code" | "opencode" | null;
+  liveBackend: "claude-code" | "opencode" | "codex" | null;
   /** Who started the live turn: only they can send messages into it. */
   liveTurnUserId: string | null;
   /** Messages waiting for this thread's agent. */

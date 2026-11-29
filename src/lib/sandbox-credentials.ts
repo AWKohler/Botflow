@@ -2,9 +2,11 @@
  * Personal credentials and shared sandboxes.
  *
  * A project sandbox is readable and writable by every member (terminal,
- * files, agents). The one personal credential that can live there is the
- * owner's Codex (ChatGPT-plan) sign-in, written by OpenCode turns, because
- * OpenCode's ChatGPT plugin can't be routed through the LLM proxy.
+ * files, agents). The one personal credential that USED to live there was
+ * the owner's Codex (ChatGPT-plan) sign-in, written by OpenCode turns.
+ * ChatGPT plans now run on the Codex agent through the LLM proxy, so nothing
+ * writes one any more; what remains here makes sure a sandbox that still
+ * holds an old one is purged before anyone else gets access.
  *
  * Rules:
  *  1. Once a project has been shared (projects.shared_at, sticky), no

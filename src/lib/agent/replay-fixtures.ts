@@ -40,7 +40,8 @@ export function listReplayFixtures(): string[] {
 export function loadReplayFixture(name: string): ReplayFixture | null {
   if (!/^[a-z0-9-]+$/.test(name) || !listReplayFixtures().includes(name)) return null;
   const events = parseEventLines(readFileSync(path.join(FIXTURE_DIR, `${name}.ndjson`), "utf8")) as ReplayFixture["events"];
-  return { name, backend: name.startsWith("opencode") ? "opencode" : "claude-code", events };
+  const backend: AgentBackend = name.startsWith("opencode") ? "opencode" : name.startsWith("codex") ? "codex" : "claude-code";
+  return { name, backend, events };
 }
 
 /** `/replay claude-code-steer` → `claude-code-steer`; anything else → null. */

@@ -33,6 +33,7 @@ import {
 } from "../claude-code/session-store";
 import { getTurnRecords, isTurnLive } from "../claude-code/turn-registry";
 import { clearOpenCodeSessionId, getOpenCodeSessionId, setOpenCodeSessionId } from "../opencode/session-store";
+import { clearCodexSessionId, getCodexSessionId, setCodexSessionId } from "../codex/session-store";
 import { TURN_PART, type TurnPartData } from "../stream-parts";
 import { ensureThreadSegment, type Thread } from "../threads";
 import { CHECKPOINT_CLI_PATH, CHECKPOINT_CLI_SOURCE } from "./script";
@@ -192,10 +193,11 @@ export async function rewindThread(input: {
     .set({ content: sql`${chatMessages.content} || ${JSON.stringify({ rolledBack: { undoId, at } })}::jsonb` })
     .where(and(inArray(chatMessages.id, hidden.map((r) => r.id)), sql`jsonb_typeof(${chatMessages.content}) = 'object'`));
 
-  const [claudeSessionId, claudeResumeAt, openCodeSessionId] = await Promise.all([
+  const [claudeSessionId, claudeResumeAt, openCodeSessionId, codexSessionId] = await Promise.all([
     getClaudeCodeSessionId(thread.id).catch(() => null),
     getClaudeCodeResumeAt(thread.id).catch(() => null),
     getOpenCodeSessionId(thread.id).catch(() => null),
+    getCodexSessionId(thread.id).catch(() => null),
   ]);
   const record: UndoRecord = {
     undoId,
@@ -208,6 +210,7 @@ export async function rewindThread(input: {
     claudeSessionId,
     claudeResumeAt,
     openCodeSessionId,
+    codexSessionId,
   };
   await setUndoRecord(record);
 
@@ -220,6 +223,7 @@ export async function rewindThread(input: {
   if (claudeSessionId && head) await setClaudeCodeResumeAt(thread.id, head).catch(() => {});
   else await clearClaudeCodeSessionId(thread.id).catch(() => {});
   await clearOpenCodeSessionId(thread.id).catch(() => {});
+  await clearCodexSessionId(thread.id).catch(() => {});
 
   // An undone failure is no longer the thread's status.
   await db.update(chatSessions).set({ lastTurnError: null, updatedAt: new Date() }).where(eq(chatSessions.id, thread.id));
@@ -266,6 +270,7 @@ export async function redoRewind(input: { project: Pick<Project, "id">; thread: 
   else await clearClaudeCodeSessionId(thread.id).catch(() => {});
   await setClaudeCodeResumeAt(thread.id, record.claudeResumeAt).catch(() => {});
   if (record.openCodeSessionId) await setOpenCodeSessionId(thread.id, record.openCodeSessionId).catch(() => {});
+  if (record.codexSessionId) await setCodexSessionId(thread.id, record.codexSessionId).catch(() => {});
   await clearUndoRecord(thread.id);
 
   return { ok: true, restored: rows.length };

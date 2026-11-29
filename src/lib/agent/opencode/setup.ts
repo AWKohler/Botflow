@@ -170,10 +170,10 @@ export async function ensureOpenCodeInstalled(
 }
 
 export interface OpenCodeAuthInput {
-  /** Codex (ChatGPT-plan) OAuth tokens — THE one documented exception where
-   *  a real credential enters the sandbox: opencode 1.17.13's codex plugin
-   *  hardcodes its endpoint and self-refreshes, so it can't ride the proxy.
-   *  Pre-sharing-GA blocker; see docs/features/llm-proxy.md. */
+  /** Codex (ChatGPT-plan) OAuth tokens. No longer written: ChatGPT plans
+   *  run on the Codex agent through the LLM proxy. Always null now; kept
+   *  (with the shared-project fence) until the credential claim machinery
+   *  in src/lib/sandbox-credentials.ts is retired. */
   codex?: {
     accessToken: string;
     refreshToken?: string | null;

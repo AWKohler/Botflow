@@ -14,7 +14,6 @@ import { requireProjectAccess } from "@/lib/project-access";
 import { SHARING_ENABLED } from "@/lib/feature-flags";
 import { getUserTier } from "@/lib/tier";
 import { getEmailForClerkUser } from "@/lib/email";
-import { getUserCredentials } from "@/lib/user-credentials";
 import {
   findClerkUserByVerifiedEmail,
   inviteExpired,
@@ -68,10 +67,6 @@ export async function GET(
 
   return NextResponse.json({
     role: access.role,
-    chatgptOffOnShare:
-      access.role === "owner" &&
-      access.project.sharedAt == null &&
-      Boolean((await getUserCredentials(userId)).codexOAuthAccessToken),
     editorsCanPush: access.project.editorsCanPush,
     editorsManageBackend: access.project.editorsManageBackend,
     shareOwnerCredits: access.project.shareOwnerCredits,
@@ -151,8 +146,7 @@ export async function POST(
       return NextResponse.json(
         {
           error:
-            "An agent using your ChatGPT plan is starting in this project. Try again in a few minutes. (ChatGPT sign-in is now turned off for this project, as it will be once it's shared.)",
-          codexBlocked: true,
+            "An agent is still being set up in this project. Try again in a few minutes.",
         },
         { status: 409 },
       );
@@ -169,8 +163,7 @@ export async function POST(
     return NextResponse.json(
       {
         error:
-          "Couldn't prepare this project's sandbox for sharing. Try again in a minute. (ChatGPT sign-in is now turned off for this project, as it will be once it's shared.)",
-        codexBlocked: true,
+          "Couldn't prepare this project's sandbox for sharing. Try again in a minute.",
       },
       { status: 503 },
     );

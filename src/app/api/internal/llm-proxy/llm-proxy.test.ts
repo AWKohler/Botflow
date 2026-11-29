@@ -324,3 +324,80 @@ describe('BYOK mode', () => {
     expect(calls).toEqual([]);
   });
 });
+
+describe('codex (ChatGPT plan, for the Codex CLI)', () => {
+  const CODEX_MODEL = 'gpt-6-luna';
+  function mockChatGPT() {
+    const calls: Upstream[] = [];
+    server.use(
+      http.post('https://chatgpt.com/backend-api/codex/*', async ({ request }) => {
+        const text = await request.text();
+        calls.push({ url: request.url, headers: request.headers, body: text ? JSON.parse(text) : null });
+        const sse = [
+          'event: response.completed',
+          `data: ${JSON.stringify({ type: 'response.completed', response: { usage: { input_tokens: 900, input_tokens_details: { cached_tokens: 600 }, output_tokens: 40 } } })}`,
+          '',
+          '',
+        ].join('\n');
+        return new HttpResponse(sse, { headers: { 'content-type': 'text/event-stream' } });
+      }),
+    );
+    return calls;
+  }
+  const codexCall = (token: string, path = ['responses']) =>
+    proxyCall({
+      token: null,
+      provider: 'codex',
+      path,
+      headers: { authorization: `Bearer ${token}` },
+      body: { model: CODEX_MODEL, stream: true, store: false, input: [] },
+    });
+
+  test("swaps the bfap_ token for the user's ChatGPT token and account id", async () => {
+    await createUser({
+      id: USER,
+      privateMetadata: {
+        codexOAuthAccessToken: 'chatgpt-ACCESS',
+        codexOAuthRefreshToken: 'chatgpt-REFRESH',
+        codexOAuthExpiresAt: Date.now() + 60 * 60 * 1000,
+        codexOAuthAccountId: 'acct_123',
+      },
+    });
+    const calls = mockChatGPT();
+    const token = await mintLlmProxyToken(binding({ provider: 'codex', credMode: 'oauth', modelId: 'gpt-6-luna', modelAllowlist: [CODEX_MODEL] }));
+    const res = await codexCall(token);
+    expect(res.status).toBe(200);
+    await res.text();
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe('https://chatgpt.com/backend-api/codex/responses');
+    expect(calls[0].headers.get('authorization')).toBe('Bearer chatgpt-ACCESS');
+    expect(calls[0].headers.get('chatgpt-account-id')).toBe('acct_123');
+    // Nothing of ours goes upstream.
+    expect(JSON.stringify([...calls[0].headers])).not.toContain('bfap_');
+  });
+
+  test('only the Responses endpoints are reachable', async () => {
+    await createUser({ id: USER, privateMetadata: { codexOAuthAccessToken: 'chatgpt-ACCESS' } });
+    const calls = mockChatGPT();
+    const token = await mintLlmProxyToken(binding({ provider: 'codex', credMode: 'oauth' }));
+    expect((await codexCall(token, ['wham', 'usage'])).status).toBe(404);
+    expect(calls).toEqual([]);
+  });
+
+  test('a token for another provider is refused here', async () => {
+    const calls = mockChatGPT();
+    const token = await mintLlmProxyToken(binding({ provider: 'openai', credMode: 'byok' }));
+    expect((await codexCall(token)).status).toBe(401);
+    expect(calls).toEqual([]);
+  });
+
+  test('a signed-out ChatGPT account → 401 asking to reconnect, nothing forwarded', async () => {
+    await createUser({ id: USER });
+    const calls = mockChatGPT();
+    const token = await mintLlmProxyToken(binding({ provider: 'codex', credMode: 'oauth' }));
+    const res = await codexCall(token);
+    expect(res.status).toBe(401);
+    expect(await res.text()).toMatch(/Reconnect ChatGPT/);
+    expect(calls).toEqual([]);
+  });
+});

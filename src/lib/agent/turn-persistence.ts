@@ -50,7 +50,7 @@ export interface AssembledTurn {
  */
 export async function assembleTurnMessage(
   ndjson: string,
-  backend: "claude-code" | "opencode",
+  backend: "claude-code" | "opencode" | "codex",
   turnId: string,
 ): Promise<AssembledTurn> {
   let sawEndTurn = false;

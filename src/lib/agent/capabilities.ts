@@ -12,7 +12,7 @@
 import type { AgentBackend } from "./backend-resolution";
 
 export interface AgentCapabilities {
-  /** Name shown to people: "Claude Code", "OpenCode". */
+  /** Name shown to people: "Claude Code", "OpenCode", "Codex". */
   label: string;
   /** Text arrives token by token. */
   streamsText: boolean;
@@ -42,6 +42,19 @@ export const AGENT_CAPABILITIES: Record<AgentBackend, AgentCapabilities> = {
     subagentTimeline: true,
     steering: true,
     conversationRewind: "native",
+    reportsRetries: true,
+    reportsLimitReset: true,
+  },
+  // Codex CLI's app-server: streamed text and command output, turn/steer
+  // mid-turn, its own retry notices (error with willRetry) and the ChatGPT
+  // plan's rate-limit windows (resetsAt).
+  codex: {
+    label: "Codex",
+    streamsText: true,
+    streamsCommandOutput: true,
+    subagentTimeline: false,
+    steering: true,
+    conversationRewind: "summary",
     reportsRetries: true,
     reportsLimitReset: true,
   },

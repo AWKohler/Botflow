@@ -38,7 +38,7 @@ export interface ClaudeCodeTurnRecord {
   /** Which in-sandbox agent ran this turn. Reattach picks the matching
    *  translator. Absent on records written before OpenCode existed —
    *  treat as "claude-code". */
-  backend?: "claude-code" | "opencode";
+  backend?: "claude-code" | "opencode" | "codex";
   /** Id of the user message that spawned this turn. Mount-time recovery uses
    *  it to match the record to the transcript's trailing user message — an
    *  exact-identity check, unlike startedAt which can't distinguish quick

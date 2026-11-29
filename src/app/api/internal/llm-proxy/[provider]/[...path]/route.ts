@@ -54,6 +54,7 @@ import {
   dialectErrorResponse,
 } from "@/lib/agent/llm-proxy/billing";
 import { getFreshAnthropicAccessToken } from "@/lib/anthropic-oauth";
+import { chatgptAccountId, getFreshCodexCredentials } from "@/lib/codex-oauth";
 import { getUserCredentials } from "@/lib/user-credentials";
 import { getUserTier } from "@/lib/tier";
 import { enforce, identifierFor } from "@/lib/rate-limit";
@@ -199,8 +200,28 @@ async function proxy(
   });
   if (outboundBody !== null) headers.set("content-type", "application/json");
 
-  if (binding.credMode === "oauth") {
-    // anthropic-only (the mint path guarantees it); refresh server-side so a
+  if (binding.credMode === "oauth" && provider === "codex") {
+    // The user's ChatGPT plan, refreshed server-side (a long turn survives an
+    // expiry without the sandbox noticing). The ChatGPT backend also needs
+    // the account the plan belongs to.
+    const creds = await getUserCredentials(binding.userId);
+    const fresh = await getFreshCodexCredentials(
+      {
+        codexOAuthAccessToken: creds.codexOAuthAccessToken,
+        codexOAuthRefreshToken: creds.codexOAuthRefreshToken,
+        codexOAuthExpiresAt: creds.codexOAuthExpiresAt,
+      },
+      binding.userId,
+    );
+    if (!fresh) {
+      await settle(null, observedModel);
+      return dialectErrorResponse(provider, 401, "Your ChatGPT sign-in has expired. Reconnect ChatGPT in Settings.", "invalid_api_key");
+    }
+    headers.set("authorization", `Bearer ${fresh.accessToken}`);
+    const accountId = creds.codexOAuthAccountId ?? chatgptAccountId(fresh.accessToken);
+    if (accountId) headers.set("chatgpt-account-id", accountId);
+  } else if (binding.credMode === "oauth") {
+    // anthropic (the mint path guarantees it); refresh server-side so a
     // long turn survives an OAuth expiry without the sandbox noticing.
     const creds = await getUserCredentials(binding.userId);
     const token = await getFreshAnthropicAccessToken(
@@ -218,14 +239,14 @@ async function proxy(
     headers.set("authorization", `Bearer ${token}`);
   } else if (binding.credMode === "byok") {
     const creds = await getUserCredentials(binding.userId);
-    const key = creds[spec.byokCredField];
+    const key = spec.byokCredField ? creds[spec.byokCredField] : null;
     if (!key) {
       await settle(null, observedModel);
       return dialectErrorResponse(provider, 401, "API key unavailable for this turn", "invalid_api_key");
     }
     setUpstreamAuth(headers, spec.authStyle, key);
   } else {
-    const key = process.env[spec.platformKeyEnv];
+    const key = spec.platformKeyEnv ? process.env[spec.platformKeyEnv] : undefined;
     if (!key) {
       await settle(null, observedModel);
       return dialectErrorResponse(provider, 401, "Platform credentials unavailable", "invalid_api_key");

@@ -596,7 +596,13 @@ function AgentThreadPanel({
 
       return {
         body: { ...(body ?? {}), messages: finalMessages, routingReason: routingReasonRef.current },
-        api: replay ? '/api/agent/replay' : backend === 'claude-code' ? '/api/agent/claude-code' : '/api/agent/opencode',
+        api: replay
+          ? '/api/agent/replay'
+          : backend === 'claude-code'
+            ? '/api/agent/claude-code'
+            : backend === 'codex'
+              ? '/api/agent/codex'
+              : '/api/agent/opencode',
       };
     },
   }));
@@ -1670,7 +1676,7 @@ function AgentThreadPanel({
   // For Claude Code projects we have authoritative usage from the SDK; use it
   // when present so the bar reflects the real (post-compaction) context size.
   // Falls back to our char/4 estimate before the first turn completes.
-  const displayedTokens = (agentBackend === 'claude-code' || agentBackend === 'opencode') && claudeCodeUsage
+  const displayedTokens = (agentBackend === 'claude-code' || agentBackend === 'opencode' || agentBackend === 'codex') && claudeCodeUsage
     ? claudeCodeUsage.tokens
     : tokenEstimate;
 
@@ -2163,7 +2169,7 @@ function AgentThreadPanel({
                     // SIGTERM handlers stop their subprocesses cleanly:
                     // Claude Code interrupts claude, OpenCode aborts the
                     // session and nukes its server process group).
-                    if (agentBackendRef.current === 'claude-code' || agentBackendRef.current === 'opencode') {
+                    if (agentBackendRef.current === 'claude-code' || agentBackendRef.current === 'opencode' || agentBackendRef.current === 'codex') {
                       fetch('/api/agent/claude-code/stop', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },

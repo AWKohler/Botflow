@@ -20,8 +20,8 @@
  *      detached and legitimately outlive the route (reattach contract). The
  *      sliding TTL catches abandoned tokens.
  *
- * No real credential of any kind enters the sandbox (sole documented
- * exception: Codex/ChatGPT-plan OAuth — see docs/features/llm-proxy.md).
+ * No real credential of any kind enters the sandbox — ChatGPT plans
+ * included (the Codex agent's custom provider is this proxy).
  * With Redis unconfigured (local dev no-op stub) resolution always fails —
  * the proxy fails closed.
  */

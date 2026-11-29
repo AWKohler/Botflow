@@ -27,6 +27,8 @@ export interface UndoRecord {
   claudeSessionId: string | null;
   claudeResumeAt: string | null;
   openCodeSessionId: string | null;
+  /** Absent on records written before Codex existed. */
+  codexSessionId?: string | null;
 }
 
 const KEY_PREFIX = "agent:undo:";

@@ -18,10 +18,15 @@
  *     → OpenCode in PLATFORM mode (the server key is injected by the LLM
  *       proxy; it never enters the sandbox).
  *
- *   Any non-Anthropic model
- *     → OpenCode, unconditionally. Credential MODE (codex-oauth / byok /
- *       platform) is resolved separately; only the tier gate can make a
- *       platform-mode model non-runnable.
+ *   OpenAI model + ChatGPT (Codex) sign-in
+ *     → Codex, OpenAI's own agent (`codex app-server`). Like Claude Code it
+ *       runs on the user's plan through the LLM proxy: the sandbox holds a
+ *       turn-scoped token, never the ChatGPT tokens, so shared projects can
+ *       use it too.
+ *
+ *   Any other non-Anthropic model
+ *     → OpenCode. Credential MODE (byok / platform) is resolved separately;
+ *       only the tier gate can make a platform-mode model non-runnable.
  *
  * Non-sandbox projects have no agent at all (runnable: false). In practice
  * they never reach the agent panel: legacy WebContainer projects are migrated
@@ -38,14 +43,17 @@ export type DerivationReason =
   | "oauth_claude_code"
   | "byok_claude_code"
   | "no_credentials"
+  | "codex_oauth_codex"
+  // Retired (ChatGPT plans run on Codex now); kept so saved values and
+  // older clients' copy still type-check.
   | "codex_oauth_opencode"
   | "byok_opencode"
   | "platform_key_opencode"
   | "tier_too_low"
   | "unsupported_platform"
-  // The user has ChatGPT (Codex) sign-in, but this project has been shared,
-  // so it can't be used (src/lib/sandbox-credentials.ts). Runs on the user's
-  // OpenAI key / plan credits instead, or can't run at all.
+  // Retired: ChatGPT sign-in used to be turned off on shared projects, when it
+  // meant real tokens in the sandbox. Codex goes through the LLM proxy, so it
+  // never is now; never derived any more.
   | "codex_blocked_byok"
   | "codex_blocked_platform"
   | "codex_blocked_unavailable";
@@ -59,8 +67,8 @@ export interface DeriveBackendInput {
   } & OpenCodeCredFlags;
   /** From /api/usage/credits. Gates platform-mode models by tier. */
   tier?: "free" | "pro" | "max";
-  /** The project has been shared, so ChatGPT (Codex) sign-in — a real token
-   *  in the sandbox — must not be used. */
+  /** Ignored: ChatGPT sign-in no longer puts a token in the sandbox, so a
+   *  shared project can use it (accepted so older callers still compile). */
   codexBlocked?: boolean;
 }
 
@@ -78,13 +86,7 @@ export interface DeriveBackendOutput {
 }
 
 export function deriveAgentBackend(input: DeriveBackendInput): DeriveBackendOutput {
-  const { model, platform, tier } = input;
-  // Only where Codex sign-in would actually have been used (OpenAI models).
-  const codexBlocked =
-    input.codexBlocked === true &&
-    !isAnthropicModel(model) &&
-    openCodeCredModeForModel(model, input.creds) === "codex-oauth";
-  const creds = codexBlocked ? { ...input.creds, hasCodexOAuth: false } : input.creds;
+  const { model, platform, tier, creds } = input;
 
   if (!platform || !isSandboxPlatform(platform)) {
     return { backend: "opencode", runnable: false, reason: "unsupported_platform" };
@@ -104,16 +106,16 @@ export function deriveAgentBackend(input: DeriveBackendInput): DeriveBackendOutp
   if (!isAnthropicModel(model)) {
     const credMode = openCodeCredModeForModel(model, creds);
     if (credMode === "codex-oauth") {
-      return { backend: "opencode", runnable: true, reason: "codex_oauth_opencode" };
+      return { backend: "codex", runnable: true, reason: "codex_oauth_codex" };
     }
     if (credMode === "byok") {
-      return { backend: "opencode", runnable: true, reason: codexBlocked ? "codex_blocked_byok" : "byok_opencode" };
+      return { backend: "opencode", runnable: true, reason: "byok_opencode" };
     }
     // Platform mode — the proxy injects the server key; tier gates access.
     if (!tierAllowsPlatform()) {
-      return { backend: "opencode", runnable: false, reason: codexBlocked ? "codex_blocked_unavailable" : "tier_too_low" };
+      return { backend: "opencode", runnable: false, reason: "tier_too_low" };
     }
-    return { backend: "opencode", runnable: true, reason: codexBlocked ? "codex_blocked_platform" : "platform_key_opencode" };
+    return { backend: "opencode", runnable: true, reason: "platform_key_opencode" };
   }
 
   // ── Anthropic model from here on ───────────────────────────────────────
@@ -169,6 +171,13 @@ export function describeDerivation(reason: DerivationReason): {
         title: "Running on Claude Code with your API key",
         body:
           "Anthropic API keys run through the official Claude Code agent inside this project's sandbox. Your key stays on our servers — the sandbox holds only a per-turn proxy token. No platform credits are consumed.",
+      };
+    case "codex_oauth_codex":
+      return {
+        chipTitle: "Your ChatGPT plan",
+        title: "Running on Codex with your ChatGPT plan",
+        body:
+          "Your turns run inside OpenAI's own Codex agent in this project's sandbox, on your ChatGPT plan. Provider access goes through Botflow's credential proxy, so your ChatGPT sign-in never enters the sandbox. No platform credits are consumed.",
       };
     case "codex_oauth_opencode":
       return {

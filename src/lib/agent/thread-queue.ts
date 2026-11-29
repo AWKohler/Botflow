@@ -23,6 +23,7 @@ import { notRolledBack } from "./checkpoints/undo-store";
 import { ensureThreadSegment, getThread, threadModel } from "./threads";
 import { startClaudeCodeTurn } from "./turn-start/claude-code";
 import { startOpenCodeTurn } from "./turn-start/opencode";
+import { startCodexTurn } from "./turn-start/codex";
 
 /** UIMessage metadata key carrying the routing reason the sender's page
  *  showed (see TurnStartContext.expectedRoutingReason). */
@@ -289,7 +290,8 @@ export async function drainThreadQueue(input: {
     creds: credFlagsFromUserCredentials(creds),
     tier,
   });
-  const start = derived.backend === "claude-code" ? startClaudeCodeTurn : startOpenCodeTurn;
+  const start =
+    derived.backend === "claude-code" ? startClaudeCodeTurn : derived.backend === "codex" ? startCodexTurn : startOpenCodeTurn;
 
   let result;
   try {

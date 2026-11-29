@@ -23,6 +23,7 @@ import { getThread, noteTurnEnded } from "@/lib/agent/threads";
 import { drainThreadQueue, enqueueMessage } from "@/lib/agent/thread-queue";
 import { setClaudeCodeSessionId } from "@/lib/agent/claude-code/session-store";
 import { setOpenCodeSessionId } from "@/lib/agent/opencode/session-store";
+import { setCodexSessionId } from "@/lib/agent/codex/session-store";
 import { enforce, identifierFor } from "@/lib/rate-limit";
 import { notifyTurnEnded } from "@/lib/native/agent-push";
 
@@ -105,7 +106,8 @@ export async function POST(req: Request) {
     // The resume pointer — the live route also saves it, but a turn started
     // by the queue drain (or whose route died early) has no live route.
     if (sessionId) {
-      const save = backend === "opencode" ? setOpenCodeSessionId : setClaudeCodeSessionId;
+      const save =
+        backend === "opencode" ? setOpenCodeSessionId : backend === "codex" ? setCodexSessionId : setClaudeCodeSessionId;
       await save(threadId, sessionId).catch(() => {});
     }
     // Tell the iOS app of the person who started the turn (no-op without it).
