@@ -329,6 +329,35 @@ describe("sign-in changes and refreshes take turns", () => {
     expect((await getUserCredentials("u-blip")).codexOAuthAccessToken).toBe("a2");
   });
 
+  test("a Redis call that hangs past the lease and then fails counts as lost", async () => {
+    const { redis } = await import("@/lib/redis");
+    const { CodexSignInLockLostError, withCodexSignInLock } = await import("./codex-oauth");
+    await createUser({ id: "u-hang" });
+    await setUserCredentials("u-hang", EXPIRED);
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+    const attempt = withCodexSignInLock("u-hang", async (changing) => {
+      const expire = vi.spyOn(redis, "expire").mockImplementation(async () => {
+        offset += 60_000; // the call hung for a minute
+        throw new Error("redis timeout");
+      });
+      try {
+        await changing();
+      } finally {
+        expire.mockRestore();
+      }
+      await setUserCredentials("u-hang", { codexOAuthAccessToken: "new" });
+    });
+    try {
+      await expect(attempt).rejects.toBeInstanceOf(CodexSignInLockLostError);
+    } finally {
+      now.mockRestore();
+    }
+    expect((await getUserCredentials("u-hang")).codexOAuthAccessToken).toBe("a1");
+    await redis.del("codex-refresh-lock:u-hang");
+  });
+
   test("a refresh that lost its lock saves nothing, and keeps the pair for the next request", async () => {
     const { redis } = await import("@/lib/redis");
     await createUser({ id: "u-lost" });

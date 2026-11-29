@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { auth } from '@/lib/auth/server';
 import { setUserCredentials } from '@/lib/user-credentials';
-import { CodexSignInBusyError, clearRescuedCodexCredentials, withCodexSignInLock } from '@/lib/codex-oauth';
+import { CodexSignInBusyError, CodexSignInLockLostError, clearRescuedCodexCredentials, withCodexSignInLock } from '@/lib/codex-oauth';
 import { enforce, identifierFor } from '@/lib/rate-limit';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
+// Up to ~40s waiting for the lock, then two OpenAI calls of at most 10s each.
+export const maxDuration = 90;
 
 const CODEX_CLIENT_ID = 'app_EMoamEEZ73f0CkXaXp7hrann';
 
@@ -50,12 +52,18 @@ export async function POST(req: NextRequest) {
       return await withCodexSignInLock(userId, async (changing) => {
         // Check if device auth has been completed. Both calls time out well
         // inside the lock's 30 seconds.
-        const tokenRes = await fetch('https://auth.openai.com/api/accounts/deviceauth/token', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ device_auth_id, user_code }),
-          signal: AbortSignal.timeout(10_000),
-        });
+        let tokenRes: Response;
+        try {
+          tokenRes = await fetch('https://auth.openai.com/api/accounts/deviceauth/token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ device_auth_id, user_code }),
+            signal: AbortSignal.timeout(10_000),
+          });
+        } catch {
+          // Slow or unreachable: nothing was redeemed, so check again later.
+          return NextResponse.json({ status: 'pending' });
+        }
 
         if (tokenRes.status === 403 || tokenRes.status === 404) {
           return NextResponse.json({ status: 'pending' });
@@ -116,6 +124,9 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ status: 'success' });
       });
     } catch (e) {
+      // Lost the lock after redeeming the code: the code is spent, start over.
+      if (e instanceof CodexSignInLockLostError) return NextResponse.json({ status: 'failed' });
+      // Never got the lock: nothing was redeemed, the next check tries again.
       if (e instanceof CodexSignInBusyError) return NextResponse.json({ status: 'pending' });
       throw e;
     }

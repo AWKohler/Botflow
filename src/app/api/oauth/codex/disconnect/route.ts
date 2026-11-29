@@ -5,6 +5,8 @@ import { CodexSignInBusyError, clearRescuedCodexCredentials, withCodexSignInLock
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
+// Up to ~40s waiting for the lock.
+export const maxDuration = 60;
 
 export async function POST() {
   try {

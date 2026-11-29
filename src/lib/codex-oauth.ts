@@ -315,13 +315,13 @@ async function withRefreshLock<T>(
    */
   const stillLocked = async () => {
     const asked = Date.now();
-    const withinLease = asked < leaseUntil;
     let held: string | null;
     try {
       if ((await redis.expire(key, REFRESH_LOCK_TTL_SECONDS)) !== 1) return false;
       held = await redis.get<string>(key);
     } catch {
-      return withinLease;
+      // Judged now, not when asked: the call may have hung past the lease.
+      return Date.now() < leaseUntil;
     }
     if (held !== token) return false;
     leaseUntil = asked + ttlMs - 5_000;
@@ -330,8 +330,11 @@ async function withRefreshLock<T>(
   try {
     return await fn(stillLocked);
   } finally {
-    const held = await redis.get<string>(key).catch(() => null);
-    if (held === token) await redis.del(key).catch(() => {});
+    // Past the lease the key may already be someone else's: let it expire.
+    if (Date.now() < leaseUntil) {
+      const held = await redis.get<string>(key).catch(() => null);
+      if (held === token) await redis.del(key).catch(() => {});
+    }
   }
 }
 
@@ -342,6 +345,9 @@ export class CodexSignInBusyError extends Error {
   }
 }
 
+/** The lock was lost before the write (nothing was written). */
+export class CodexSignInLockLostError extends CodexSignInBusyError {}
+
 /**
  * Change the user's ChatGPT sign-in (sign in, disconnect) holding the lock
  * refreshes take, so neither a refresh nor the save of an unsaved rotation
@@ -349,7 +355,7 @@ export class CodexSignInBusyError extends Error {
  * lifetime (a refresh renews it only while it is still working); throws
  * CodexSignInBusyError rather than ever writing unlocked. `fn` calls
  * `changing()` right before it writes: it renews the lock (throwing
- * CodexSignInBusyError if it was lost meanwhile, so nothing is written) and
+ * CodexSignInLockLostError if it was lost meanwhile, so nothing is written) and
  * bumps the sign-in generation, a second line of defence against a refresh
  * that outlived its lock. `fn` should also clear the unsaved rotation
  * (clearRescuedCodexCredentials).
@@ -359,7 +365,7 @@ export async function withCodexSignInLock<T>(userId: string, fn: (changing: () =
     userId,
     (stillLocked) =>
       fn(async () => {
-        if (!(await stillLocked())) throw new CodexSignInBusyError();
+        if (!(await stillLocked())) throw new CodexSignInLockLostError();
         await redis.incr(generationKey(userId)).catch(() => {});
       }),
     (REFRESH_LOCK_TTL_SECONDS + 10) * 1000,
