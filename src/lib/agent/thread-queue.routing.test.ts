@@ -24,8 +24,8 @@ setupTestDb();
 const OWNER = 'user_owner';
 
 async function setup() {
-  const p = await createProject({ userId: OWNER, model: 'gpt-6.1-sol' });
-  const [t] = await currentTestDb().insert(chatSessions).values({ projectId: p.id, createdBy: OWNER, model: 'gpt-6.1-sol' }).returning();
+  const p = await createProject({ userId: OWNER, model: 'gpt-6.2-sol' });
+  const [t] = await currentTestDb().insert(chatSessions).values({ projectId: p.id, createdBy: OWNER, model: 'gpt-6.2-sol' }).returning();
   await signInAs(OWNER);
   return { p, t };
 }

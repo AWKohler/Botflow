@@ -205,7 +205,7 @@ function AgentThreadPanel({
     }).catch(() => {});
   }, [projectId, threadId]);
   const creds = useProviderCreds();
-  const { hasOpenAIKey, hasAnthropicKey, hasClaudeOAuth, hasCodexOAuth, hasFireworksKey, hasGoogleKey, hasXaiKey, hasTogetherKey, useTogetherKimi } = creds;
+  const { hasOpenAIKey, hasAnthropicKey, hasClaudeOAuth, hasCodexOAuth, hasFireworksKey, hasGoogleKey, hasXaiKey } = creds;
   const [showSettings, setShowSettings] = useState(false);
   const [projectName, setProjectName] = useState<string | null>(null);
   // A request that never became a turn (refused, network). A turn's own
@@ -428,10 +428,8 @@ function AgentThreadPanel({
           hasFireworksKey: Boolean(hasFireworksKey),
           hasGoogleKey: Boolean(hasGoogleKey),
           hasXaiKey: Boolean(hasXaiKey),
-          hasTogetherKey: Boolean(hasTogetherKey),
         },
         tier: userTier,
-        useTogetherKimi,
         codexBlocked: projectShared,
       }),
     [
@@ -445,9 +443,7 @@ function AgentThreadPanel({
       hasFireworksKey,
       hasGoogleKey,
       hasXaiKey,
-      hasTogetherKey,
       userTier,
-      useTogetherKimi,
     ],
   );
   const agentBackend = derivedBackend.backend;
@@ -550,9 +546,7 @@ function AgentThreadPanel({
   providerLabelRef.current =
     derivedBackend.reason === 'codex_oauth_opencode'
       ? "OpenAI's ChatGPT service"
-      : model === 'fireworks-kimi-k2p7' && useTogetherKimi
-        ? 'Together AI'
-        : PROVIDER_DISPLAY_NAME[MODEL_CONFIGS[model].provider] ?? 'The model provider';
+      : PROVIDER_DISPLAY_NAME[MODEL_CONFIGS[model].provider] ?? 'The model provider';
 
   // --- Stable transport ref (v6) ---
   // Endpoint is chosen per-request from the derived agent backend (see
@@ -2115,7 +2109,6 @@ function AgentThreadPanel({
               variant="composer"
               openDirection="up"
               align="end"
-              useTogetherKimi={useTogetherKimi}
               leading={<BackendGlyphInfo backend={agentBackend} tooltipPlacement="above-end" />}
             />
             <div className="flex items-center gap-1">

@@ -59,7 +59,6 @@ import {
 import {
   REVENUECAT_ENABLED,
   STRIPE_CONNECT_ENABLED,
-  USE_TOGETHER_KIMI,
 } from "@/lib/feature-flags";
 import {
   OAUTH_PROVIDER_IDS,
@@ -185,7 +184,6 @@ export async function startOpenCodeTurn(ctx: TurnStartContext): Promise<TurnStar
     platform,
     creds: credFlags,
     tier: userTier,
-    useTogetherKimi: USE_TOGETHER_KIMI,
     codexBlocked,
   });
   if (derived.backend !== "opencode") {
@@ -208,7 +206,7 @@ export async function startOpenCodeTurn(ctx: TurnStartContext): Promise<TurnStar
     };
   }
 
-  const modelRef = resolveOpenCodeModel(selectedModel, { useTogetherKimi: USE_TOGETHER_KIMI });
+  const modelRef = resolveOpenCodeModel(selectedModel);
 
   const userPrompt = extractCurrentUserText(messages);
   // Resolve attached images server-side (self-contained payload; the sandbox
@@ -236,7 +234,7 @@ export async function startOpenCodeTurn(ctx: TurnStartContext): Promise<TurnStar
   //   /api/internal/llm-proxy/<provider>, which also meters + bills
   //   platform-mode requests.
   const turnId = Math.random().toString(36).slice(2, 10);
-  const credMode = openCodeCredModeForModel(selectedModel, codexBlocked ? { ...credFlags, hasCodexOAuth: false } : credFlags, USE_TOGETHER_KIMI);
+  const credMode = openCodeCredModeForModel(selectedModel, codexBlocked ? { ...credFlags, hasCodexOAuth: false } : credFlags);
   const useCodex = credMode === "codex-oauth";
 
   const proxyProvider = proxyProviderForOpenCodeId(modelRef.providerID);

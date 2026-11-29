@@ -15,9 +15,6 @@ export interface ProviderCreds {
   hasFireworksKey: boolean | null;
   hasGoogleKey: boolean | null;
   hasXaiKey: boolean | null;
-  hasTogetherKey: boolean | null;
-  /** Server flag (USE_TOGETHER_KIMI): Kimi K2.7 is served by Together AI, not Fireworks. */
-  useTogetherKimi: boolean;
 }
 
 const UNKNOWN: ProviderCreds = {
@@ -28,8 +25,6 @@ const UNKNOWN: ProviderCreds = {
   hasFireworksKey: null,
   hasGoogleKey: null,
   hasXaiKey: null,
-  hasTogetherKey: null,
-  useTogetherKimi: false,
 };
 
 export function useProviderCreds(): ProviderCreds {
@@ -48,8 +43,6 @@ export function useProviderCreds(): ProviderCreds {
         hasFireworksKey: Boolean(data.hasFireworksKey),
         hasGoogleKey: Boolean(data.hasGoogleKey),
         hasXaiKey: Boolean(data.hasXaiKey),
-        hasTogetherKey: Boolean(data.hasTogetherKey),
-        useTogetherKimi: Boolean(data.useTogetherKimi),
       });
     } catch {
       /* keep the last known flags */
