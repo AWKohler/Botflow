@@ -57,7 +57,7 @@ const pillars = [
     icon: LayoutDashboard,
     title: 'Admin UI, built in',
     description:
-      "The real Convex dashboard lives inside the Database tab. Browse tables, run functions, inspect logs — without leaving the workspace.",
+      "The real Convex dashboard lives inside the Database tab. Browse tables, run functions, inspect logs — without leaving the editor.",
   },
 ];
 

@@ -5,7 +5,8 @@ import { projects } from '@/db/schema';
 import { eq } from 'drizzle-orm';
 import { isConvexQuotaError, provisionConvexBackend } from '@/lib/convex-platform';
 import { getUserTierAndLimits, isBetaUser } from '@/lib/tier';
-import { countUserConvexProjects } from '@/lib/usage';
+import { countUserConvexProjects, countUserProjects } from '@/lib/usage';
+import { creationColumns, resolveCreationTarget } from '@/lib/workspaces';
 import { getUserCredentials, setUserCredentials, type UserCredentials } from '@/lib/user-credentials';
 import { isManagedConvexEnabled, normalizeProjectPlatform, type ProjectPlatform, type BackendType } from '@/lib/project-platform';
 import { resolveModelId } from '@/lib/agent/models';
@@ -151,10 +152,37 @@ export async function GET(request: Request) {
     return redirectToSignIn({ returnBackUrl: request.url });
   }
 
+  const errorRedirect = (code: string) => {
+    const errUrl = new URL('/', request.url);
+    errUrl.searchParams.set('error', code);
+    return NextResponse.redirect(errUrl);
+  };
+
+  // Which workspace, and so who owns the project. A member creating in a
+  // shared workspace creates it for the workspace's owner, on the owner's
+  // plan: every owner-scoped check below uses ownerId, not userId.
+  const target = await resolveCreationTarget(userId, url.searchParams.get('workspaceId'));
+  if (!target.ok) return errorRedirect(target.code);
+  const ownerId = target.ownerId;
+  if (target.onBehalfOfOwner) {
+    try {
+      const [limits, count, beta] = await Promise.all([
+        getUserTierAndLimits(ownerId),
+        countUserProjects(ownerId),
+        isBetaUser(ownerId),
+      ]);
+      if (!beta && count >= limits.maxProjects) return errorRedirect('workspace_owner_limit');
+    } catch (err) {
+      // e.g. the owner's account no longer exists.
+      console.error('[start] could not check the workspace owner\'s plan:', err);
+      return errorRedirect('workspace_not_found');
+    }
+  }
+
   // This is the landing page's primary creation path. Enforce the same Swift
   // entitlement as the JSON projects API so direct URLs cannot create an
   // unusable Swift project.
-  if (platform === 'swift' && !(await canUseSwift(userId))) {
+  if (platform === 'swift' && !(await canUseSwift(ownerId))) {
     const errUrl = new URL('/', request.url);
     errUrl.searchParams.set('error', 'swift_requires_pro');
     return NextResponse.redirect(errUrl);
@@ -194,12 +222,14 @@ export async function GET(request: Request) {
       // MuhKoo is platform-owned and web-only; honored only for sandboxed-web.
       backendType = 'muhkoo';
     } else if (backendTypeParam === 'user') {
+      // Your own Convex account can't back a project someone else owns.
+      if (target.onBehalfOfOwner) return errorRedirect('workspace_byoc_owner_only');
       backendType = 'user';
     } else if (backendTypeParam === 'none') {
       backendType = supportsNoBackend ? 'none' : 'platform';
     } else if (creds.convexBackendPreference === 'none' && supportsNoBackend) {
       backendType = 'none';
-    } else if (creds.convexBackendPreference === 'user' && !!creds.convexOAuthAccessToken) {
+    } else if (creds.convexBackendPreference === 'user' && !!creds.convexOAuthAccessToken && !target.onBehalfOfOwner) {
       backendType = 'user';
     } else {
       backendType = 'platform';
@@ -210,7 +240,7 @@ export async function GET(request: Request) {
     );
 
     // MuhKoo is in private beta — non-beta users cannot create MuhKoo projects.
-    if (backendType === 'muhkoo' && !(await isBetaUser(userId))) {
+    if (backendType === 'muhkoo' && !(await isBetaUser(ownerId))) {
       const errUrl = new URL('/', request.url);
       errUrl.searchParams.set('error', 'muhkoo_beta');
       return NextResponse.redirect(errUrl);
@@ -241,8 +271,8 @@ export async function GET(request: Request) {
       const managedConvexEnabled = isManagedConvexEnabled();
       const cloudConvexForAll = process.env.ALLOW_CLOUD_CONVEX_FOR_ALL === 'true';
       const [limits, beta] = await Promise.all([
-        getUserTierAndLimits(userId),
-        isBetaUser(userId),
+        getUserTierAndLimits(ownerId),
+        isBetaUser(ownerId),
       ]);
 
       let allowed: boolean;
@@ -253,7 +283,7 @@ export async function GET(request: Request) {
       } else if (limits.tier === 'free') {
         allowed = cloudConvexForAll;
       } else {
-        const currentConvex = await countUserConvexProjects(userId);
+        const currentConvex = await countUserConvexProjects(ownerId);
         allowed = currentConvex < limits.maxConvexProjects;
       }
 
@@ -308,13 +338,13 @@ export async function GET(request: Request) {
 
     // Free-tier owners get the self-hosted sandbox backend (when the rollout
     // switch is on); paid tiers stay on Vercel. Sticky for the project's life.
-    const sandboxProvider = await chooseProviderForNewProject(userId);
+    const sandboxProvider = await chooseProviderForNewProject(ownerId);
 
     const [project] = await db
       .insert(projects)
       .values({
         name,
-        userId,
+        ...creationColumns(target, userId),
         platform,
         model,
         backendType,
@@ -376,7 +406,7 @@ export async function GET(request: Request) {
       }
     } else {
       // Platform-managed: provision under our account
-      const limits = await getUserTierAndLimits(userId);
+      const limits = await getUserTierAndLimits(ownerId);
       const cloudConvexForAll = process.env.ALLOW_CLOUD_CONVEX_FOR_ALL === 'true';
       if (isManagedConvexEnabled() && (cloudConvexForAll || limits.tier !== 'free')) {
         try {

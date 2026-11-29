@@ -32,13 +32,14 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull, lte, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
-import { chatSessions, projectMembers, projects, type Project } from "@/db/schema";
+import { chatSessions, projectMembers, projects, workspaces, type Project } from "@/db/schema";
 import { REDIS_CONFIGURED, redis } from "@/lib/redis";
 import { isSandboxPlatform } from "@/lib/project-platform";
 import { SandboxCredentialRefused, purgeOpenCodeCredentials } from "@/lib/agent/opencode/setup";
 import { getTurnRecords, isTurnLive, markTurnDead } from "@/lib/agent/claude-code/turn-registry";
 import { revokeToolToken } from "@/lib/agent/claude-code/tool-token";
 import { revokeLlmProxyToken } from "@/lib/agent/llm-proxy/token";
+import { projectWorkspaceEverShared } from "@/lib/workspaces";
 
 /** Covers a cold sandbox resume + purge. Sandbox safety doesn't depend on
  *  it (see rule 4); it only keeps the database state consistent. */
@@ -183,13 +184,9 @@ export async function withPersonalSandboxCredential<T>(
     const state = await loadCredentialState(projectId);
     if (!state || !personalSandboxCredentialsAllowed(state)) return { ok: false, reason: "shared" };
     // Belt and braces: any member row at all (e.g. an invite written by an
-    // older deployment that didn't set shared_at) means shared.
-    const [member] = await getDb()
-      .select({ id: projectMembers.id })
-      .from(projectMembers)
-      .where(eq(projectMembers.projectId, projectId))
-      .limit(1);
-    if (member) {
+    // older deployment that didn't set shared_at), on the project or its
+    // workspace, means shared.
+    if (await everHadCollaborators(projectId)) {
       await getDb().update(projects).set({ sharedAt: new Date() }).where(eq(projects.id, projectId));
       return { ok: false, reason: "shared" };
     }
@@ -199,12 +196,7 @@ export async function withPersonalSandboxCredential<T>(
       // may have run after a share admitted someone who planted the file.
       // Callers must only act on the returned value, never inside fn.
       const after = await loadCredentialState(projectId);
-      const [memberAfter] = await getDb()
-        .select({ id: projectMembers.id })
-        .from(projectMembers)
-        .where(eq(projectMembers.projectId, projectId))
-        .limit(1);
-      if (!after || after.sharedAt || memberAfter) return { ok: false, reason: "shared" };
+      if (!after || after.sharedAt || (await everHadCollaborators(projectId))) return { ok: false, reason: "shared" };
       return { ok: true, value };
     }
     const claim = await claimSandboxForCredential(projectId);
@@ -230,6 +222,16 @@ export async function withPersonalSandboxCredential<T>(
   });
 }
 
+/** Any member row on the project, or a shared workspace around it. */
+async function everHadCollaborators(projectId: string): Promise<boolean> {
+  const [member] = await getDb()
+    .select({ id: projectMembers.id })
+    .from(projectMembers)
+    .where(eq(projectMembers.projectId, projectId))
+    .limit(1);
+  return Boolean(member) || (await projectWorkspaceEverShared(projectId));
+}
+
 /**
  * Compare-and-set: claim the sandbox for a personal credential only if the
  * project is STILL unshared at this instant (pairs with the single
@@ -253,13 +255,16 @@ export async function claimSandboxForCredential(
       and(
         eq(projects.id, projectId),
         isNull(projects.sharedAt),
+        // ...nor is its workspace (markWorkspaceShared marks the workspace
+        // before its projects, so this closes the gap between the two).
+        sql`not exists (select 1 from ${workspaces} w where w.id = ${projects.workspaceId} and w.shared_at is not null)`,
         or(isNull(projects.credentialWriteUntil), lte(projects.credentialWriteUntil, now)),
       ),
     )
     .returning({ id: projects.id });
   if (row) return { until };
   const state = await loadCredentialState(projectId);
-  return !state || state.sharedAt ? "shared" : "busy";
+  return !state || state.sharedAt || (await projectWorkspaceEverShared(projectId)) ? "shared" : "busy";
 }
 
 /** After a purge killed every OpenCode process: mark their turns dead (so

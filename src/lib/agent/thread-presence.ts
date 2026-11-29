@@ -8,7 +8,7 @@
  */
 import { eq, and } from "drizzle-orm";
 import { getDb } from "@/db";
-import { projectMembers, type Project } from "@/db/schema";
+import { projectMembers, workspaceMembers, type Project } from "@/db/schema";
 import { redis } from "@/lib/redis";
 import { identityClient } from "@/lib/auth/server";
 
@@ -30,7 +30,9 @@ export function initialsFor(name: string): string {
 }
 
 /** Owner + active members → display identity. Cached; never throws. */
-export async function getProjectPeople(project: Pick<Project, "id" | "userId">): Promise<Record<string, ThreadPerson>> {
+export async function getProjectPeople(
+  project: Pick<Project, "id" | "userId"> & Partial<Pick<Project, "workspaceId">>,
+): Promise<Record<string, ThreadPerson>> {
   const cacheKey = `thread-people:${project.id}`;
   try {
     const cached = await redis.get<Record<string, ThreadPerson> | string>(cacheKey);
@@ -45,7 +47,14 @@ export async function getProjectPeople(project: Pick<Project, "id" | "userId">):
       .select({ userId: projectMembers.userId })
       .from(projectMembers)
       .where(and(eq(projectMembers.projectId, project.id), eq(projectMembers.status, "active")));
-    const ids = [project.userId, ...members.map((m) => m.userId).filter((v): v is string => Boolean(v))];
+    // Members of the project's workspace are people in it too.
+    const wsMembers = project.workspaceId
+      ? await getDb()
+          .select({ userId: workspaceMembers.userId })
+          .from(workspaceMembers)
+          .where(and(eq(workspaceMembers.workspaceId, project.workspaceId), eq(workspaceMembers.status, "active")))
+      : [];
+    const ids = [project.userId, ...[...members, ...wsMembers].map((m) => m.userId).filter((v): v is string => Boolean(v))];
     const client = await identityClient();
     const { data } = await client.users.getUserList({ userId: [...new Set(ids)], limit: 100 });
     for (const u of data) {

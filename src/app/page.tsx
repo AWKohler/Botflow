@@ -234,7 +234,7 @@
 //     icon: Github,
 //     title: 'GitHub built in',
 //     description:
-//       'Push to GitHub without leaving your workspace. Commit, push, pull — version control from the start.',
+//       'Push to GitHub without leaving the editor. Commit, push, pull — version control from the start.',
 //   },
 //   {
 //     icon: Layers,
@@ -783,7 +783,7 @@
 //               {
 //                 logo: <Github className="h-8 w-8 text-[var(--sand-text)]" />,
 //                 name: 'GitHub',
-//                 desc: 'Version control and collaboration. Connect a repo, push commits, and pull updates from the workspace.',
+//                 desc: 'Version control and collaboration. Connect a repo, push commits, and pull updates from the editor.',
 //               },
 //               {
 //                 logo: (
@@ -1029,6 +1029,8 @@ import { Convex } from '@/components/icons/convex';
 import { Anthropic } from '@/components/icons/anthropic';
 import { OpenAI } from '@/components/icons/openai';
 import { Swift } from '@/components/icons/swift';
+import { WorkspacePicker } from '@/components/workspaces/workspace-picker';
+import { DEFAULT_WORKSPACE_ID, useWorkspaces } from '@/components/workspaces/use-workspaces';
 import { Instrument_Serif } from 'next/font/google';
 import {
   isManagedConvexEnabled,
@@ -1208,7 +1210,7 @@ const features = [
     title: 'GitHub built in',
     shortTitle: 'GitHub',
     description:
-      'Push to GitHub without leaving your workspace. Commit, push, pull — version control from the start.',
+      'Push to GitHub without leaving the editor. Commit, push, pull — version control from the start.',
   },
   {
     icon: Layers,
@@ -1332,6 +1334,16 @@ const HERO_MESSAGES: React.ComponentProps<typeof WorkspaceMockup>['messages'] = 
 export default function LandingV2() {
   const router = useRouter();
   const { isSignedIn, user } = useUser();
+  // Where the new project goes. The picker shows only when the user can
+  // create in two or more workspaces; otherwise it's always their Default.
+  const { workspaces } = useWorkspaces(Boolean(isSignedIn));
+  const creatableWorkspaces = useMemo(() => (workspaces ?? []).filter((w) => w.canCreate), [workspaces]);
+  const [workspaceId, setWorkspaceId] = useState<string>(DEFAULT_WORKSPACE_ID);
+  useEffect(() => {
+    // Linked from a workspace on the projects page (?workspace=<id>).
+    const wanted = new URLSearchParams(window.location.search).get('workspace');
+    if (wanted && creatableWorkspaces.some((w) => w.id === wanted)) setWorkspaceId(wanted);
+  }, [creatableWorkspaces]);
   // Beta access is available immediately from Clerk metadata. Paid access is
   // resolved from the same authoritative tier endpoint used by server gates.
   const isBetaUser = (user?.publicMetadata as { isBeta?: boolean } | undefined)?.isBeta === true;
@@ -1496,6 +1508,9 @@ export default function LandingV2() {
     params.set('visibility', 'public');
     params.set('platform', platform);
     params.set('model', model);
+    if (workspaceId !== DEFAULT_WORKSPACE_ID && creatableWorkspaces.some((w) => w.id === workspaceId)) {
+      params.set('workspaceId', workspaceId);
+    }
     const defaultName = prompt.trim() ? prompt.trim().slice(0, 48) : 'New Project';
     params.set('name', defaultName);
     setPendingParams(params);
@@ -1520,7 +1535,7 @@ export default function LandingV2() {
   const handleSend = useCallback(() => {
     start(Boolean(isSignedIn));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isSignedIn, prompt, platform, model, userTier, convexBackendType, hasConvexOAuth, pendingImages.length]);
+  }, [isSignedIn, prompt, platform, model, userTier, convexBackendType, hasConvexOAuth, pendingImages.length, workspaceId, creatableWorkspaces]);
 
   const handleCreateProject = async () => {
     if (!pendingParams) return;
@@ -1703,6 +1718,10 @@ export default function LandingV2() {
         managed_convex_disabled: { title: 'Managed Convex unavailable', description: 'New projects use Bring Your Own Convex or No Backend. Connect your free Convex account to add a backend.' },
         convex_requires_pro: { title: 'Managed Convex requires Pro or Max', description: 'Upgrade to Pro or Max to create projects with a Botflow-managed Convex backend, or choose "No Backend".' },
         swift_requires_pro: { title: 'Swift requires Pro or Max', description: 'Upgrade to Pro or Max to create native Swift projects.' },
+        workspace_not_found: { title: 'Workspace unavailable', description: "That workspace no longer exists, or you're no longer a member of it." },
+        workspace_create_not_allowed: { title: "Can't create projects there", description: "The workspace's owner hasn't allowed members to create projects in it." },
+        workspace_owner_limit: { title: "Workspace is full", description: "This workspace's owner has reached their plan's project limit." },
+        workspace_byoc_owner_only: { title: 'Choose a different backend', description: 'Bring your own Convex is only available to the workspace owner. Choose Managed or No backend.' },
       };
       const errMsg = errorMessages[errorParam] ?? { title: 'Error', description: 'Something went wrong creating your project.' };
       toast(errMsg);
@@ -2270,6 +2289,14 @@ export default function LandingV2() {
                     </div>
                   </div>
                 </div>
+                {isSignedIn && creatableWorkspaces.length >= 2 && (
+                  <WorkspacePicker
+                    className="mt-2 flex justify-start"
+                    workspaces={creatableWorkspaces}
+                    value={workspaceId}
+                    onChange={setWorkspaceId}
+                  />
+                )}
               </div>
             </Reveal>
 
@@ -2656,7 +2683,7 @@ export default function LandingV2() {
               {
                 logo: <Github className="h-8 w-8 text-[var(--sand-text)]" />,
                 name: 'GitHub',
-                desc: 'Version control and collaboration. Connect a repo, push commits, and pull updates from the workspace.',
+                desc: 'Version control and collaboration. Connect a repo, push commits, and pull updates from the editor.',
               },
               {
                 logo: (

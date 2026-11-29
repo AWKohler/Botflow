@@ -3,11 +3,13 @@ import { getDb } from '@/db';
 import { projects, projectMembers, type Project } from '@/db/schema';
 import { SHARING_ENABLED } from '@/lib/feature-flags';
 import { secureProjectForSharing } from '@/lib/sandbox-credentials';
+import { applyWorkspaceSwitches, isActiveWorkspaceMember, loadWorkspace } from '@/lib/workspaces';
 
 /**
  * Roles a user can hold on a project. The owner is projects.userId (never a
- * project_members row); active members hold 'editor'
- * (docs/features/project-sharing-plan.md §3).
+ * project_members row); active members of the project, or of the workspace
+ * it lives in, hold 'editor' (docs/features/project-sharing-plan.md §3,
+ * src/lib/workspaces.ts).
  */
 export type ProjectRole = 'owner' | 'editor';
 
@@ -54,12 +56,16 @@ export async function requireProjectAccess(
   opts: RequireProjectAccessOptions = {},
 ): Promise<ProjectAccess | null> {
   const db = getDb();
-  const [project] = await db
+  const [row] = await db
     .select()
     .from(projects)
     .where(eq(projects.id, projectId))
     .limit(1);
-  if (!project) return null;
+  if (!row) return null;
+  // A project in a workspace runs on the workspace's permission switches,
+  // whoever is asking (the owner's UI shows what editors may do).
+  const workspace = row.workspaceId ? await loadWorkspace(row.workspaceId) : null;
+  const project = applyWorkspaceSwitches(row, workspace);
   if (project.userId === userId) return { project, role: 'owner' };
   if (!SHARING_ENABLED || minRole === 'owner') return null;
 
@@ -74,7 +80,13 @@ export async function requireProjectAccess(
       ),
     )
     .limit(1);
-  if (!member) return null;
+  // Workspace membership counts only for the owner's own workspace (it
+  // always is: a workspace's owner owns every project in it).
+  const viaWorkspace =
+    !member && workspace !== null && workspace.ownerId === project.userId
+      ? await isActiveWorkspaceMember(workspace.id, userId)
+      : false;
+  if (!member && !viaWorkspace) return null;
 
   // A member is about to get in. If the project isn't recorded as shared
   // yet (an invite written by an older deployment) or its sandbox may still

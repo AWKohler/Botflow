@@ -9,7 +9,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth, identityClient } from "@/lib/auth/server";
 import { and, eq } from "drizzle-orm";
 import { getDb } from "@/db";
-import { projectMembers } from "@/db/schema";
+import { projectMembers, workspaceMembers } from "@/db/schema";
+import { liveWorkspaceMembers, loadWorkspace } from "@/lib/workspaces";
 import { requireProjectAccess } from "@/lib/project-access";
 import { SHARING_ENABLED } from "@/lib/feature-flags";
 import { getUserTier } from "@/lib/tier";
@@ -66,8 +67,22 @@ export async function GET(
     }
   }
 
+  // A project in a workspace: everyone in the workspace has access too, and
+  // the switches below are the workspace's (applied by requireProjectAccess).
+  const workspace = access.project.workspaceId ? await loadWorkspace(access.project.workspaceId) : null;
+  let workspaceInfo: { id: string; name: string; memberCount: number } | null = null;
+  if (workspace) {
+    const wsRows = await db.select().from(workspaceMembers).where(eq(workspaceMembers.workspaceId, workspace.id));
+    workspaceInfo = {
+      id: workspace.id,
+      name: workspace.name,
+      memberCount: liveWorkspaceMembers(wsRows).filter((m) => access.role === "owner" || m.status === "active").length,
+    };
+  }
+
   return NextResponse.json({
     role: access.role,
+    workspace: workspaceInfo,
     chatgptOffOnShare:
       access.role === "owner" &&
       access.project.sharedAt == null &&

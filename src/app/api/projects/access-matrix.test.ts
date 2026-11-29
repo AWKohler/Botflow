@@ -16,7 +16,7 @@ import { eq } from 'drizzle-orm';
 import { projects } from '@/db/schema';
 import { signInAs, signOut } from '@/test/auth';
 import { currentTestDb, setupTestDb, snapshotDb } from '@/test/db';
-import { addMember, createProject } from '@/test/factories';
+import { addMember, addWorkspaceMember, createProject, createWorkspace } from '@/test/factories';
 import { takeUnhandledRequests } from '@/test/network';
 import { callRoute, type HttpMethod, type RouteHandler } from '@/test/route';
 
@@ -121,6 +121,7 @@ const POLICY: Record<string, Access> = {
   'GET sandbox/session': 'editor',
   'POST sandbox/session': 'editor',
   'PATCH sharing-settings': 'owner',
+  'POST move': 'owner',
   'POST snapshot': 'editor',
   'POST stripe/account-session': 'owner',
   'GET stripe/account-status': 'editor',
@@ -208,12 +209,24 @@ function inventory(): Entry[] {
 
 const ENTRIES = inventory();
 
-async function seedProject(sub: string, flags: Partial<typeof projects.$inferInsert> = {}) {
-  const p = await createProject({
-    userId: OWNER,
-    platform: /^(swift|app-store)/.test(sub) ? 'swift' : 'sandboxed-web',
-    ...flags,
-  });
+/** How EDITOR gets in: invited to the project, or a member of the
+ *  workspace it lives in (whose switches then apply instead of the
+ *  project's own). */
+type Via = 'project' | 'workspace';
+
+async function seedProject(sub: string, flags: Partial<typeof projects.$inferInsert> = {}, via: Via = 'project') {
+  const platform = /^(swift|app-store)/.test(sub) ? 'swift' : 'sandboxed-web';
+  if (via === 'workspace') {
+    const ws = await createWorkspace({
+      ownerId: OWNER,
+      editorsCanPush: Boolean(flags.editorsCanPush),
+      editorsManageBackend: Boolean(flags.editorsManageBackend),
+    });
+    const p = await createProject({ userId: OWNER, platform, workspaceId: ws.id });
+    await addWorkspaceMember(ws.id, EDITOR);
+    return p;
+  }
+  const p = await createProject({ userId: OWNER, platform, ...flags });
   await addMember(p.id, EDITOR);
   return p;
 }
@@ -274,51 +287,53 @@ describe.each(ENTRIES.filter((e) => e.key in POLICY))('$key', (entry) => {
     await expectRefused(entry, p.id, access === 'secret' ? [401] : [404]);
   });
 
-  if (access === 'owner') {
-    gapTest('editor → refused', async () => {
-      const p = await seedProject(entry.sub);
-      await signInAs(EDITOR, { plan: 'max' });
-      await expectRefused(entry, p.id, [403, 404]);
-    });
-  }
+  for (const via of ['project', 'workspace'] as const) {
+    if (access === 'owner') {
+      gapTest(`editor (${via}) → refused`, async () => {
+        const p = await seedProject(entry.sub, {}, via);
+        await signInAs(EDITOR, { plan: 'max' });
+        await expectRefused(entry, p.id, [403, 404]);
+      });
+    }
 
-  if (access === 'push' || access === 'backend') {
-    const flag = access === 'push' ? 'editorsCanPush' : 'editorsManageBackend';
+    if (access === 'push' || access === 'backend') {
+      const flag = access === 'push' ? 'editorsCanPush' : 'editorsManageBackend';
 
-    test(`editor without ${flag} → refused`, async () => {
-      const p = await seedProject(entry.sub);
-      await signInAs(EDITOR, { plan: 'max' });
-      await expectRefused(entry, p.id, [403, 404]);
-    });
+      test(`editor (${via}) without ${flag} → refused`, async () => {
+        const p = await seedProject(entry.sub, {}, via);
+        await signInAs(EDITOR, { plan: 'max' });
+        await expectRefused(entry, p.id, [403, 404]);
+      });
 
-    test(`editor with ${flag} → same response as owner`, async () => {
-      const ownerP = await seedProject(entry.sub, { [flag]: true });
-      await signInAs(OWNER, { plan: 'max' });
-      const ownerRes = await call(entry, ownerP.id);
-      takeUnhandledRequests();
+      test(`editor (${via}) with ${flag} → same response as owner`, async () => {
+        const ownerP = await seedProject(entry.sub, { [flag]: true }, via);
+        await signInAs(OWNER, { plan: 'max' });
+        const ownerRes = await call(entry, ownerP.id);
+        takeUnhandledRequests();
 
-      const p = await seedProject(entry.sub, { [flag]: true });
-      await signInAs(EDITOR, { plan: 'max' });
-      const res = await call(entry, p.id);
-      takeUnhandledRequests();
-      expect(res.status).toBe(ownerRes.status);
-    });
-  }
+        const p = await seedProject(entry.sub, { [flag]: true }, via);
+        await signInAs(EDITOR, { plan: 'max' });
+        const res = await call(entry, p.id);
+        takeUnhandledRequests();
+        expect(res.status).toBe(ownerRes.status);
+      });
+    }
 
-  if (access === 'editor') {
-    test('editor → same response as owner', async () => {
-      const ownerP = await seedProject(entry.sub);
-      await signInAs(OWNER, { plan: 'max' });
-      const ownerRes = await call(entry, ownerP.id);
-      takeUnhandledRequests();
+    if (access === 'editor') {
+      test(`editor (${via}) → same response as owner`, async () => {
+        const ownerP = await seedProject(entry.sub, {}, via);
+        await signInAs(OWNER, { plan: 'max' });
+        const ownerRes = await call(entry, ownerP.id);
+        takeUnhandledRequests();
 
-      const p = await seedProject(entry.sub);
-      await signInAs(EDITOR, { plan: 'max' });
-      const res = await call(entry, p.id);
-      takeUnhandledRequests();
-      expect(res.status).toBe(ownerRes.status);
-      expect([401, 403]).not.toContain(res.status);
-    });
+        const p = await seedProject(entry.sub, {}, via);
+        await signInAs(EDITOR, { plan: 'max' });
+        const res = await call(entry, p.id);
+        takeUnhandledRequests();
+        expect(res.status).toBe(ownerRes.status);
+        expect([401, 403]).not.toContain(res.status);
+      });
+    }
   }
 });
 

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { SignedIn, SignedOut, SignInButton } from '@/components/auth';
@@ -20,6 +20,9 @@ import {
   Check,
   AlertTriangle,
   PauseCircle,
+  FolderInput,
+  Settings2,
+  Users,
 } from 'lucide-react';
 import { useToast } from '@/components/ui/toast';
 import { AppShell } from '@/components/site/AppShell';
@@ -31,17 +34,116 @@ import { Menu, MenuItem, MenuSeparator, menuItemClass } from '@/components/ui/me
 import { MODEL_CONFIGS } from '@/lib/agent/models';
 import type { Project } from '@/db/schema';
 import { getProjectPlatformLabel } from '@/lib/project-platform';
+import { Tabs } from '@/components/ui/tabs';
+import { DEFAULT_WORKSPACE_ID, useWorkspaces, type WorkspaceSummary } from '@/components/workspaces/use-workspaces';
+import { NewWorkspaceDialog, WorkspaceDialog } from '@/components/workspaces/workspace-dialog';
+
+/** A row of GET /api/projects. */
+type ProjectRow = Project & {
+  /** Where this viewer files it: 'default', a workspace id, or 'shared'
+   *  (shared with them on its own). */
+  workspaceKey?: string;
+  /** Someone else owns it. */
+  shared?: boolean;
+  /** Who created it, when that wasn't the viewer. */
+  createdByName?: string;
+};
+
+const SHARED_KEY = 'shared';
+const SELECTED_KEY = 'botflow:projects-workspace';
+
+function readStoredSelection(): string | null {
+  try {
+    return window.localStorage.getItem(SELECTED_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function storeSelection(value: string) {
+  try {
+    window.localStorage.setItem(SELECTED_KEY, value);
+  } catch {
+    /* a convenience only */
+  }
+}
 
 export default function ProjectsPage() {
   const router = useRouter();
   const { toast } = useToast();
-  const [projects, setProjects] = useState<Project[]>([]);
+  const [projects, setProjects] = useState<ProjectRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [thumbnailErrors, setThumbnailErrors] = useState<Record<string, true>>({});
   const [copiedSlug, setCopiedSlug] = useState<string | null>(null);
+  const { workspaces, reload: reloadWorkspaces } = useWorkspaces();
+  const [selected, setSelected] = useState<string>(DEFAULT_WORKSPACE_ID);
+  const [managing, setManaging] = useState<WorkspaceSummary | null>(null);
+  const [creatingWorkspace, setCreatingWorkspace] = useState(false);
+  const [movingId, setMovingId] = useState<string | null>(null);
+
+  // Remembered or linked (?workspace=) selection, once the list is known.
+  useEffect(() => {
+    if (!workspaces) return;
+    const fromUrl = new URLSearchParams(window.location.search).get('workspace');
+    const wanted = fromUrl ?? readStoredSelection();
+    if (wanted && (wanted === SHARED_KEY || workspaces.some((w) => w.id === wanted))) setSelected(wanted);
+  }, [workspaces]);
+
+  const selectWorkspace = (value: string) => {
+    setSelected(value);
+    storeSelection(value);
+  };
+
+  const hasSharedBucket = projects.some((p) => p.workspaceKey === SHARED_KEY);
+  // Workspaces stay out of sight until there is more than one place to show.
+  const showWorkspaces = (workspaces?.length ?? 1) > 1 || hasSharedBucket;
+  // A selection that no longer exists (deleted, left) falls back to Default.
+  const current = showWorkspaces
+    ? selected === SHARED_KEY
+      ? hasSharedBucket ? SHARED_KEY : DEFAULT_WORKSPACE_ID
+      : workspaces?.some((w) => w.id === selected) ? selected : DEFAULT_WORKSPACE_ID
+    : DEFAULT_WORKSPACE_ID;
+  const currentWorkspace = workspaces?.find((w) => w.id === current) ?? null;
+  const visibleProjects = useMemo(
+    () => (showWorkspaces ? projects.filter((p) => (p.workspaceKey ?? DEFAULT_WORKSPACE_ID) === current) : projects),
+    [projects, showWorkspaces, current],
+  );
+  // Workspaces this user owns: the only places their own projects can move to.
+  const ownedWorkspaces = (workspaces ?? []).filter((w) => w.role === 'owner');
+  const newProjectHref =
+    currentWorkspace && !currentWorkspace.isDefault && currentWorkspace.canCreate ? `/?workspace=${currentWorkspace.id}` : '/';
+
+  const moveProject = async (project: ProjectRow, target: WorkspaceSummary) => {
+    setMovingId(project.id);
+    setOpenMenuId(null);
+    try {
+      const res = await fetch(`/api/projects/${project.id}/move`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspaceId: target.id }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { error?: string; stoppedAgents?: number };
+      if (!res.ok) {
+        toast({ title: 'Couldn’t move the project', description: data.error ?? 'Something went wrong.' });
+        return;
+      }
+      setProjects((prev) => prev.map((p) => (p.id === project.id ? { ...p, workspaceKey: target.id, workspaceId: target.isDefault ? null : target.id } : p)));
+      toast({
+        title: `Moved to ${target.name}`,
+        description:
+          data.stoppedAgents && data.stoppedAgents > 0
+            ? 'Its running agents were stopped while its sandbox was prepared for a shared workspace. Send your message again to continue.'
+            : undefined,
+      });
+    } catch {
+      toast({ title: 'Couldn’t reach Botflow', description: 'Try again in a moment.' });
+    } finally {
+      setMovingId(null);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -50,7 +152,7 @@ export default function ProjectsPage() {
         const res = await fetch('/api/projects');
         if (cancelled) return;
         if (res.ok) {
-          const data = (await res.json()) as Project[];
+          const data = (await res.json()) as ProjectRow[];
           if (cancelled) return;
           setProjects(data);
           setLoadError(null);
@@ -104,7 +206,7 @@ export default function ProjectsPage() {
   };
 
 
-  const handleCopyShareLink = async (project: Project) => {
+  const handleCopyShareLink = async (project: ProjectRow) => {
     if (!project.publicSlug) return;
     const url = `${window.location.origin}/p/${project.publicSlug}`;
     try {
@@ -141,18 +243,73 @@ export default function ProjectsPage() {
         description={
           loading || loadError
             ? 'Everything you have built with Botflow.'
-            : `${projects.length} project${projects.length !== 1 ? 's' : ''}`
+            : `${visibleProjects.length} project${visibleProjects.length !== 1 ? 's' : ''}`
         }
         action={
-          // With no projects yet, the empty state below carries the one action.
-          !loading && !loadError && projects.length === 0 ? undefined : (
-            <Link href="/" className={buttonClass({ variant: 'primary' })}>
-              <Plus className="h-4 w-4" />
-              New project
-            </Link>
-          )
+          <div className="flex items-center gap-2">
+            {/* Tucked away: one quiet button until a second workspace exists. */}
+            {!showWorkspaces && workspaces && (
+              <button type="button" onClick={() => setCreatingWorkspace(true)} className={buttonClass({ variant: 'ghost' })}>
+                New workspace
+              </button>
+            )}
+            {/* With no projects yet, the empty state below carries the one action. */}
+            {!loading && !loadError && projects.length === 0 ? null : current === SHARED_KEY ||
+              (currentWorkspace && !currentWorkspace.canCreate) ? null : (
+              <Link href={newProjectHref} className={buttonClass({ variant: 'primary' })}>
+                <Plus className="h-4 w-4" />
+                New project
+              </Link>
+            )}
+          </div>
         }
       />
+
+      {showWorkspaces && workspaces && (
+        <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="-mx-4 flex min-w-0 items-center gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:px-0 sm:pb-0">
+            <Tabs
+              className="shrink-0"
+              options={[
+                ...workspaces.map((w) => ({ value: w.id, text: w.name })),
+                ...(hasSharedBucket ? [{ value: SHARED_KEY, text: 'Shared with you' }] : []),
+              ]}
+              selected={current}
+              onSelect={selectWorkspace}
+            />
+            <button
+              type="button"
+              onClick={() => setCreatingWorkspace(true)}
+              className={buttonClass({ variant: 'ghost', size: 'icon-sm', className: 'shrink-0' })}
+              aria-label="New workspace"
+              title="New workspace"
+            >
+              <Plus className="h-4 w-4" />
+            </button>
+          </div>
+          {currentWorkspace && !currentWorkspace.isDefault && (
+            <button
+              type="button"
+              onClick={() => setManaging(currentWorkspace)}
+              className={buttonClass({ variant: 'ghost', size: 'sm', className: 'shrink-0 self-start max-sm:-ml-2.5 sm:self-auto' })}
+            >
+              {currentWorkspace.role === 'owner' ? (
+                <>
+                  {currentWorkspace.memberCount > 0 ? <Users className="h-4 w-4" /> : <Settings2 className="h-4 w-4" />}
+                  {currentWorkspace.memberCount > 0
+                    ? `Shared with ${currentWorkspace.memberCount} ${currentWorkspace.memberCount === 1 ? 'person' : 'people'}`
+                    : 'Share & settings'}
+                </>
+              ) : (
+                <>
+                  <Users className="h-4 w-4" />
+                  {currentWorkspace.ownerName ? `${currentWorkspace.ownerName}’s workspace` : 'Shared workspace'}
+                </>
+              )}
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="mt-8">
         <SignedOut>
@@ -193,25 +350,36 @@ export default function ProjectsPage() {
                 </button>
               }
             />
-          ) : projects.length === 0 ? (
+          ) : visibleProjects.length === 0 ? (
             <EmptyState
               className="rounded-xl border border-dashed border-border-strong bg-surface py-20"
               icon={Layers}
-              title="No projects yet"
-              description="Describe an app and Botflow builds it. Your projects will show up here."
+              title={projects.length === 0 ? 'No projects yet' : `No projects in ${currentWorkspace?.name ?? 'this workspace'} yet`}
+              description={
+                currentWorkspace && !currentWorkspace.canCreate
+                  ? 'The owner hasn’t allowed members to create projects here.'
+                  : projects.length === 0
+                    ? 'Describe an app and Botflow builds it. Your projects will show up here.'
+                    : 'Describe an app and Botflow builds it here.'
+              }
               action={
-                <Link href="/" className={buttonClass({ variant: 'primary' })}>
-                  <Plus className="h-4 w-4" />
-                  Create your first project
-                </Link>
+                currentWorkspace && !currentWorkspace.canCreate ? undefined : (
+                  <Link href={newProjectHref} className={buttonClass({ variant: 'primary' })}>
+                    <Plus className="h-4 w-4" />
+                    {projects.length === 0 ? 'Create your first project' : 'New project'}
+                  </Link>
+                )
               }
             />
           ) : (
             <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-              {projects.map((project) => {
+              {visibleProjects.map((project) => {
                 const hasDatabase = Boolean((project.userConvexUrl || project.convexDeployUrl) && (project.userConvexDeployKey || project.convexDeployKey));
                 const thumbnailFailed = Boolean(thumbnailErrors[project.id]);
                 const modelLabel = MODEL_CONFIGS[project.model as keyof typeof MODEL_CONFIGS]?.displayName ?? project.model;
+                const moveTargets = project.shared
+                  ? []
+                  : ownedWorkspaces.filter((w) => w.id !== (project.workspaceKey ?? DEFAULT_WORKSPACE_ID));
 
                 return (
                   <div
@@ -288,7 +456,7 @@ export default function ProjectsPage() {
                         <p className="mt-1 truncate text-[13px] text-muted">
                           {formatDate(project.lastOpened)}
                           <span className="mx-1.5 text-subtle">·</span>
-                          {modelLabel}
+                          {project.createdByName ? `by ${project.createdByName}` : modelLabel}
                         </p>
                       </div>
 
@@ -352,15 +520,32 @@ export default function ProjectsPage() {
                                 </a>
                               </>
                             )}
-                            <MenuSeparator />
-                            <MenuItem
-                              tone="danger"
-                              onClick={() => handleDeleteProject(project.id)}
-                              disabled={deletingId === project.id}
-                            >
-                              <Trash2 className="h-4 w-4" />
-                              {deletingId === project.id ? 'Deleting…' : 'Delete project'}
-                            </MenuItem>
+                            {moveTargets.length > 0 && (
+                              <>
+                                <MenuSeparator />
+                                <div className="px-2.5 pb-1 pt-1.5 text-[11px] font-medium text-muted">Move to</div>
+                                {moveTargets.map((w) => (
+                                  <MenuItem key={w.id} onClick={() => void moveProject(project, w)} disabled={movingId === project.id}>
+                                    <FolderInput className="h-4 w-4 text-muted" />
+                                    <span className="truncate">{w.name}</span>
+                                  </MenuItem>
+                                ))}
+                              </>
+                            )}
+                            {/* Only the owner can delete a project. */}
+                            {!project.shared && (
+                              <>
+                                <MenuSeparator />
+                                <MenuItem
+                                  tone="danger"
+                                  onClick={() => handleDeleteProject(project.id)}
+                                  disabled={deletingId === project.id}
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                  {deletingId === project.id ? 'Deleting…' : 'Delete project'}
+                                </MenuItem>
+                              </>
+                            )}
                           </Menu>
                         )}
                       </div>
@@ -375,6 +560,32 @@ export default function ProjectsPage() {
 
       {openMenuId && (
         <div className="fixed inset-0 z-30" onClick={() => setOpenMenuId(null)} />
+      )}
+
+      <NewWorkspaceDialog
+        open={creatingWorkspace}
+        onClose={() => setCreatingWorkspace(false)}
+        onCreated={(w) => {
+          setCreatingWorkspace(false);
+          selectWorkspace(w.id);
+          void reloadWorkspaces();
+          toast({ title: `Created ${w.name}`, description: 'Move projects into it from their menu, or start a new one here.' });
+        }}
+      />
+      {managing && (
+        <WorkspaceDialog
+          workspace={managing}
+          open
+          onClose={() => setManaging(null)}
+          onChanged={() => void reloadWorkspaces()}
+          onGone={(how) => {
+            setManaging(null);
+            selectWorkspace(DEFAULT_WORKSPACE_ID);
+            void reloadWorkspaces();
+            if (how === 'left') setProjects((prev) => prev.filter((p) => p.workspaceKey !== managing.id));
+            else setProjects((prev) => prev.map((p) => (p.workspaceKey === managing.id ? { ...p, workspaceKey: DEFAULT_WORKSPACE_ID, workspaceId: null } : p)));
+          }}
+        />
       )}
     </AppShell>
   );
