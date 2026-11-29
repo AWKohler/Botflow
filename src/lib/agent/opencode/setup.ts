@@ -429,22 +429,29 @@ export async function readOpenCodeAuth(
 /**
  * Remove an OpenCode `openai` sign-in (real ChatGPT tokens, written before
  * ChatGPT plans moved to the Codex agent) from the sandbox's auth file.
- * Leaves every other entry alone. Returns whether there was one.
+ * Leaves every other entry alone. Resolves only when the result is certain
+ * ("removed", or "absent": no file, or no such entry); throws otherwise, so
+ * the caller tries again on a later turn.
  */
-export async function removeLegacyOpenCodeCodexAuth(projectId: string): Promise<boolean> {
+export async function removeLegacyOpenCodeCodexAuth(projectId: string): Promise<"removed" | "absent"> {
   const sandbox = await getOrCreatePersistentSandbox(projectId);
   const script = [
     "const fs = require('fs');",
     "const f = process.argv[1];",
-    "let a; try { a = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { process.exit(0); }",
-    "if (!a || !a.openai || a.openai.type !== 'oauth') process.exit(0);",
+    "let text;",
+    "try { text = fs.readFileSync(f, 'utf8'); } catch (e) { if (e && e.code === 'ENOENT') { console.log('ABSENT'); process.exit(0); } throw e; }",
+    "const a = JSON.parse(text);",
+    "if (!a || !a.openai || a.openai.type !== 'oauth') { console.log('ABSENT'); process.exit(0); }",
     "delete a.openai;",
     "fs.writeFileSync(f + '.tmp', JSON.stringify(a), { mode: 0o600 });",
     "fs.renameSync(f + '.tmp', f);",
     "console.log('REMOVED');",
   ].join(" ");
   const cmd = await sandbox.runCommand({ cmd: "sh", args: ["-c", `node -e "$0" ${SH_AUTH}`, script] });
-  return (await cmd.stdout()).includes("REMOVED");
+  const out = (await cmd.stdout()).trim();
+  if (cmd.exitCode === 0 && out.endsWith("REMOVED")) return "removed";
+  if (cmd.exitCode === 0 && out.endsWith("ABSENT")) return "absent";
+  throw new Error(`Could not clean the OpenCode auth file (exit ${cmd.exitCode}): ${(await cmd.stderr()).slice(-300)}`);
 }
 
 /**

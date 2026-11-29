@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { auth } from '@/lib/auth/server';
 import { setUserCredentials } from '@/lib/user-credentials';
-import { clearRescuedCodexCredentials } from '@/lib/codex-oauth';
+import { clearRescuedCodexCredentials, withCodexSignInLock } from '@/lib/codex-oauth';
 import { enforce, identifierFor } from '@/lib/rate-limit';
 
 export const dynamic = 'force-dynamic';
@@ -95,14 +95,16 @@ export async function POST(req: NextRequest) {
       ? Date.now() + tokens.expires_in * 1000 - 5 * 60 * 1000
       : null;
 
-    await setUserCredentials(userId, {
-      codexOAuthAccessToken: tokens.access_token,
-      codexOAuthRefreshToken: tokens.refresh_token ?? null,
-      codexOAuthExpiresAt: expiresAt,
-      codexOAuthAccountId: accountId,
+    await withCodexSignInLock(userId, async () => {
+      await setUserCredentials(userId, {
+        codexOAuthAccessToken: tokens.access_token,
+        codexOAuthRefreshToken: tokens.refresh_token ?? null,
+        codexOAuthExpiresAt: expiresAt,
+        codexOAuthAccountId: accountId,
+      });
+      // A fresh sign-in replaces any unsaved rotation of the old one.
+      await clearRescuedCodexCredentials(userId);
     });
-    // A fresh sign-in replaces any unsaved rotation of the old one.
-    await clearRescuedCodexCredentials(userId);
 
     return NextResponse.json({ status: 'success' });
   } catch (e) {

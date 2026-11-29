@@ -53,8 +53,9 @@ ChatGPT token refresh happens only in the proxy, one per user at a time,
 always decided on the credentials as stored once the lock is held (a refresh
 token is single-use; resending a used one can revoke the sign-in). A
 refreshed pair that can't be saved is kept in Redis for as long as it is
-usable and saved by the next request that holds the lock; signing in again
-or disconnecting drops it. A dead sign-in is caught before the turn starts
+usable (its expiry plus a day, at most 30 days) and saved by the next request
+that holds the lock; signing in again or disconnecting (which take the same
+lock) drops it. A dead sign-in is caught before the turn starts
 (`codex_reconnect`).
 
 Old sandboxes may still hold real tokens from the OpenCode path: the first
@@ -87,11 +88,14 @@ marked experimental, so the version is pinned (`CODEX_VERSION`, override with
   a stop that kills Codex first (the shared stop script signals the bridge's
   children before the bridge) leaves re-parented. So Codex runs with a
   per-turn marker variable that every command inherits, and on a stop or a
-  failure the bridge kills every live process carrying it (Linux `/proc`;
+  failure the bridge freezes and kills every live process carrying it, plus
+  whatever is still below Codex (Linux `/proc`;
   verified in a container with the production stop script and a command
-  started 0.3s before the stop). A normal finish only ends Codex itself, so a
-  dev server the agent started in the background keeps running, as with the
-  other agents.
+  started 0.3s before the stop). A normal finish, or a failure Codex reports
+  itself (a plan limit), only ends Codex, so a dev server the agent started in
+  the background keeps running, as with the other agents. A command that
+  drops the marker (`env -i`, `sudo`) and is re-parented before a stop
+  reaches the bridge can escape the sweep.
 - Features that don't belong in a Botflow sandbox or could call other models
   are switched off on the command line (multi-agent, the guardian reviewer,
   image generation, browser and computer use): the proxy only allows the

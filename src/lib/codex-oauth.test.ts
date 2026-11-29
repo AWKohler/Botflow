@@ -28,7 +28,6 @@ import { server } from "@/test/network";
 import {
   codexNeedsRefresh,
   getFreshCodexCredentials,
-  shouldAdoptSandboxCodexAuth,
 } from "./codex-oauth";
 
 setupTestDb();
@@ -42,34 +41,6 @@ const EXPIRED = {
   codexOAuthExpiresAt: NOW - HOUR,
 };
 
-describe("shouldAdoptSandboxCodexAuth", () => {
-  test("adopts a NEWER pair OpenCode rotated mid-turn", () => {
-    expect(
-      shouldAdoptSandboxCodexAuth(
-        { access: "a2", refresh: "r2", expires: NOW + 10 * 24 * HOUR },
-        { refreshToken: "r1", expiresAt: NOW + HOUR },
-      ),
-    ).toBe(true);
-  });
-
-  test("never adopts the older pair left in the sandbox after a refresh or a fresh sign-in", () => {
-    // The incident: the sandbox still holds the pre-rotation pair (expired);
-    // the stored pair is the new one from the sign-in.
-    expect(
-      shouldAdoptSandboxCodexAuth(
-        { access: "old-access", refresh: "dead-refresh", expires: NOW - HOUR },
-        { refreshToken: "fresh-refresh", expiresAt: NOW + 10 * 24 * HOUR },
-      ),
-    ).toBe(false);
-  });
-
-  test("ignores identical, incomplete, or missing sandbox auth", () => {
-    const stored = { refreshToken: "r1", expiresAt: NOW + HOUR };
-    expect(shouldAdoptSandboxCodexAuth({ access: "a", refresh: "r1", expires: NOW + 9 * HOUR }, stored)).toBe(false);
-    expect(shouldAdoptSandboxCodexAuth({ refresh: "r2", expires: NOW + 9 * HOUR }, stored)).toBe(false);
-    expect(shouldAdoptSandboxCodexAuth(null, stored)).toBe(false);
-  });
-});
 
 describe("codexNeedsRefresh", () => {
   test("refreshes within 5 minutes of expiry, not before; unknown expiry never forces it", () => {
@@ -267,4 +238,24 @@ describe("an unsaved rotation", () => {
     );
     return called;
   }
+});
+
+describe("disconnect", () => {
+  test("an unsaved rotation can't bring a disconnected sign-in back", async () => {
+    const { clearUserCredentials } = await import("@/lib/user-credentials");
+    const { clearRescuedCodexCredentials, withCodexSignInLock } = await import("./codex-oauth");
+    await createUser({ id: "u-disc" });
+    await setUserCredentials("u-disc", EXPIRED);
+    server.use(http.post(TOKEN_URL, () => HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 864000 })));
+    saves.failing = true;
+    await getFreshCodexCredentials(EXPIRED, "u-disc"); // leaves an unsaved rotation
+    saves.failing = false;
+    await withCodexSignInLock("u-disc", async () => {
+      await clearUserCredentials("u-disc", ["codexOAuthAccessToken", "codexOAuthRefreshToken", "codexOAuthExpiresAt", "codexOAuthAccountId"]);
+      await clearRescuedCodexCredentials("u-disc");
+    });
+    // A caller still holding the old (pre-disconnect) credentials gets nothing.
+    expect(await getFreshCodexCredentials(EXPIRED, "u-disc")).toBeNull();
+    expect((await getUserCredentials("u-disc")).codexOAuthAccessToken).toBeNull();
+  });
 });

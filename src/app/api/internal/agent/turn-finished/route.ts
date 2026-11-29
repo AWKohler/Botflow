@@ -2,7 +2,7 @@
  * POST /api/internal/agent/turn-finished
  *   Authorization: Bearer <turn tool token>
  *
- * Called by an in-sandbox bridge (Claude Code or OpenCode) when its turn ends
+ * Called by an in-sandbox bridge (Claude Code, Codex or OpenCode) when its turn ends
  * — normally, with an error, or on SIGTERM. Saves the turn's assistant reply
  * and the agent's session pointer server-side (threads nobody is watching
  * still keep their history and resume correctly), records the outcome on the

@@ -38,7 +38,7 @@
 import { CHECKPOINT_LIB_SOURCE } from "../checkpoints/script";
 import { STEER_LIB_SOURCE } from "../steer-script";
 
-export const CODEX_SCRIPTS_VERSION = "3";
+export const CODEX_SCRIPTS_VERSION = "4";
 
 export const CODEX_BRIDGE_SOURCE = `#!/usr/bin/env node
 /* eslint-disable */
@@ -134,15 +134,18 @@ function settleSteers() {
   for (const steer of waiting) emit({ type: "steer_unsent", ...steerPayload(steer) });
 }
 
-function fail(message, info) {
+function fail(message, info, opts) {
   if (stopRequested || finished) return;
   finished = true;
-  sweepOnExit = true;
+  // A turn Codex itself reported as failed (a plan limit, a full context)
+  // ended cleanly: like a normal finish, what the agent started in the
+  // background keeps running. Crashes, the watchdog and the like sweep.
+  sweepOnExit = !(opts && opts.clean);
   try { flushDeltas(); } catch {}
   try { settleSteers(); } catch {}
   try { emitTurnSummary(); } catch {}
   emit({ type: "error", error: message, ...(info ? { info } : {}) });
-  killServer(true);
+  killServer(sweepOnExit);
   notifyTurnFinished().finally(() => process.exit(1));
 }
 
@@ -268,7 +271,7 @@ const overrides = [
   "check_for_update_on_startup=false",
   // Commands the agent runs don't see the turn's tokens (the proxy token and
   // the tool token are only for Codex and the bridge).
-  'shell_environment_policy.exclude=["*TOKEN*", "*_KEY", "*SECRET*", "BOTFLOW_CONFIG_PATH"]',
+  'shell_environment_policy.exclude=["*TOKEN*", "*_KEY", "*SECRET*", "BOTFLOW_CONFIG_PATH", "BOTFLOW_VERCEL_BYPASS"]',
   // Not for a Botflow sandbox, and some would call models other than the
   // turn's (the proxy only allows the turn's model).
   "features.multi_agent=false",
@@ -312,24 +315,26 @@ for (const o of overrides) args.push("-c", o);
 const RUN_MARKER = "BOTFLOW_CODEX_RUN";
 const runId = String(turnId || "turn") + "-" + process.pid + "-" + Math.random().toString(36).slice(2, 10);
 
-/** Live processes carrying this turn's marker (Linux /proc), or, where
- *  there is no /proc, the processes below "root" right now. */
-function processesOfThisTurn(root) {
-  if (existsSync("/proc/self/environ")) {
-    const needle = RUN_MARKER + "=" + runId + "\\0";
-    const out = [];
-    let entries = [];
-    try { entries = readdirSync("/proc"); } catch { return out; }
-    for (const name of entries) {
-      if (!/^\\d+$/.test(name)) continue;
-      const pid = Number(name);
-      if (pid === process.pid) continue;
-      try {
-        if (readFileSync("/proc/" + name + "/environ", "latin1").includes(needle)) out.push(pid);
-      } catch { /* gone, or not ours */ }
-    }
-    return out;
+/** Live processes carrying this turn's marker (Linux /proc). */
+function markedProcesses() {
+  const out = [];
+  if (!existsSync("/proc/self/environ")) return out;
+  const needle = RUN_MARKER + "=" + runId + "\\0";
+  let entries = [];
+  try { entries = readdirSync("/proc"); } catch { return out; }
+  for (const name of entries) {
+    if (!/^\\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (pid === process.pid) continue;
+    try {
+      if (readFileSync("/proc/" + name + "/environ", "latin1").includes(needle)) out.push(pid);
+    } catch { /* gone, or not readable */ }
   }
+  return out;
+}
+
+/** The processes below "root" right now. */
+function liveDescendants(root) {
   let table;
   try {
     table = execFileSync("ps", ["-A", "-o", "pid=,ppid="], { encoding: "utf8", timeout: 5000 });
@@ -352,6 +357,12 @@ function processesOfThisTurn(root) {
   return out;
 }
 
+/** Everything this turn started: marked (Linux), plus what is still below
+ *  Codex (catches commands that dropped the marker: env -i, sudo). */
+function processesOfThisTurn(root) {
+  return [...new Set([...markedProcesses(), ...liveDescendants(root)])].filter((pid) => pid !== process.pid);
+}
+
 /**
  * End Codex. A normal finish leaves whatever the agent deliberately started
  * in the background (a dev server) running, like the other agents; a stop or
@@ -359,9 +370,26 @@ function processesOfThisTurn(root) {
  */
 function killServer(sweep) {
   if (!server) return;
-  const doomed = sweep && server.pid ? processesOfThisTurn(server.pid) : [];
+  if (!sweep || !server.pid) {
+    try { process.kill(-server.pid, "SIGKILL"); } catch { try { server.kill("SIGKILL"); } catch {} }
+    return;
+  }
+  // Freeze first, then look again: a process can't fork away between the
+  // look and the kill.
+  const frozen = new Set();
+  try { process.kill(-server.pid, "SIGSTOP"); } catch {}
+  for (let round = 0; round < 3; round++) {
+    let added = 0;
+    for (const pid of processesOfThisTurn(server.pid)) {
+      if (frozen.has(pid)) continue;
+      frozen.add(pid);
+      added++;
+      try { process.kill(pid, "SIGSTOP"); } catch {}
+    }
+    if (added === 0) break;
+  }
   try { process.kill(-server.pid, "SIGKILL"); } catch { try { server.kill("SIGKILL"); } catch {} }
-  for (const pid of doomed) { try { process.kill(pid, "SIGKILL"); } catch {} }
+  for (const pid of frozen) { try { process.kill(pid, "SIGKILL"); } catch {} }
 }
 process.on("exit", () => {
   killServer(sweepOnExit);
@@ -536,7 +564,7 @@ function handleNotification(msg) {
         ...(error.codexErrorInfo !== undefined && error.codexErrorInfo !== null ? { codexErrorInfo: error.codexErrorInfo } : {}),
         ...(error.additionalDetails ? { additionalDetails: String(error.additionalDetails).slice(0, 2000) } : {}),
         ...(lastRateLimits ? { rateLimits: lastRateLimits } : {}),
-      });
+      }, { clean: !abortRequested });
     }
   }
 }
@@ -576,8 +604,9 @@ function finish(aborted) {
   settleSteers();
   emitTurnSummary();
   emit({ type: "end_turn", ...(aborted ? { aborted: true } : {}) });
-  // A user abort is a stop: end what the turn started.
-  if (aborted) sweepOnExit = true;
+  // A user abort is a stop: end what the turn started (also when the stop
+  // and the turn's own end crossed).
+  if (aborted || abortRequested) sweepOnExit = true;
   killServer(sweepOnExit);
   notifyTurnFinished().finally(() => process.exit(0));
 }

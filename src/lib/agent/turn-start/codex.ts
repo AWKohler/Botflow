@@ -368,6 +368,7 @@ export async function startCodexTurn(ctx: TurnStartContext): Promise<TurnStartRe
 async function retireLegacyCodexAuth(projectId: string): Promise<void> {
   const key = `codex:legacy-auth-retired:${projectId}`;
   if (await redis.get(key).catch(() => null)) return;
+  // Throws unless the file is certainly clean; then the next turn retries.
   await removeLegacyOpenCodeCodexAuth(projectId);
   await redis.setex(key, 60 * 60 * 24 * 180, "1").catch(() => {});
 }

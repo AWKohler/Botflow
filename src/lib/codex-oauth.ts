@@ -184,7 +184,11 @@ export async function getFreshCodexCredentials(
     } catch {
       return current; // can't see the latest: don't refresh blind
     }
-    if (!stored.codexOAuthAccessToken) return null; // disconnected meanwhile
+    if (!stored.codexOAuthAccessToken) {
+      // Disconnected: an unsaved rotation of that sign-in goes too.
+      await redis.del(rescueKey(userId)).catch(() => {});
+      return null;
+    }
     const storedSet: FreshCodexCreds = {
       accessToken: stored.codexOAuthAccessToken,
       refreshToken: stored.codexOAuthRefreshToken,
@@ -250,6 +254,20 @@ async function withRefreshLock<T>(userId: string, fn: () => Promise<T>): Promise
   }
 }
 
+/**
+ * Change the user's ChatGPT sign-in (sign in, disconnect) under the same lock
+ * refreshes take, so a refresh or the save of an unsaved rotation can never
+ * land in between and write the old sign-in back. `fn` should also clear the
+ * unsaved rotation (clearRescuedCodexCredentials).
+ */
+export async function withCodexSignInLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+  const result = await withRefreshLock(userId, fn);
+  // Couldn't get the lock in time: the user asked for this, so do it anyway
+  // (a refresh still running then saves at worst an older set, replaced by
+  // the next sign-in).
+  return result === LOCK_TIMEOUT ? fn() : result;
+}
+
 /** Refresh `latest` (caller holds the lock and has just read it). */
 async function refreshLocked(latest: FreshCodexCreds, userId: string): Promise<FreshCodexCreds | null> {
   const outcome = await refreshCodexOAuthToken(latest.refreshToken!, userId);
@@ -292,19 +310,3 @@ export function chatgptAccountId(accessToken: string): string | null {
   }
 }
 
-/**
- * Should a Codex credential pair found in the sandbox's OpenCode auth.json
- * replace the stored one? Only when it is NEWER — i.e. OpenCode refreshed
- * mid-turn and the route that would have persisted the rotation died. Never
- * when the stored pair is newer (a fresh sign-in, or our own server-side
- * refresh): adopting the sandbox's older pair would overwrite good tokens
- * with already-rotated, dead ones on every turn.
- */
-export function shouldAdoptSandboxCodexAuth(
-  sandbox: { access?: string; refresh?: string; expires?: number } | null | undefined,
-  stored: { refreshToken: string | null; expiresAt: number | null },
-): boolean {
-  if (!sandbox?.access || !sandbox.refresh) return false;
-  if (sandbox.refresh === stored.refreshToken) return false;
-  return (sandbox.expires ?? 0) > (stored.expiresAt ?? 0);
-}
