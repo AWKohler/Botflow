@@ -528,6 +528,18 @@ describe('the landing page creation path (/start)', () => {
     expect(await db().select().from(projects)).toHaveLength(0);
   });
 
+  test.each(['same-origin', 'none'])('Sec-Fetch-Site %s (the landing page, a typed URL) is accepted', async (site) => {
+    await createUser({ id: OWNER, plan: 'pro' });
+    const ws = await createWorkspace({ ownerId: OWNER });
+    await addWorkspaceMember(ws.id, MEMBER);
+    await signInAs(MEMBER);
+    const { GET } = await import('@/app/start/route');
+    const qs = new URLSearchParams({ platform: 'sandboxed-web', backendType: 'none', name: 'x', workspaceId: ws.id });
+    const res = await callRoute(GET, { path: `/start?${qs}`, headers: { 'sec-fetch-site': site } });
+    expect(res.headers.get('location')).toMatch(/\/workspace\//);
+    expect(await db().select().from(projects)).toHaveLength(1);
+  });
+
   test("a member asking for Swift on a free owner's plan hears about the owner's plan", async () => {
     await createUser({ id: OWNER });
     const ws = await createWorkspace({ ownerId: OWNER });
@@ -687,5 +699,42 @@ describe('round 2 review fixes', () => {
     const p = await createProject({ userId: OWNER, workspaceId: ws.id, editorsManageBackend: true });
     await resyncWorkspaceSwitches(p.id);
     expect((await project(p.id)).editorsManageBackend).toBe(false);
+  });
+});
+
+
+describe('round 3 review fixes', () => {
+  test('the database refuses to delete a workspace that still has projects', async () => {
+    const ws = await createWorkspace({ ownerId: OWNER });
+    await createProject({ userId: OWNER, workspaceId: ws.id });
+    await expect(db().delete(workspaces).where(eq(workspaces.id, ws.id))).rejects.toThrow();
+  });
+
+  test('so a project arriving mid-delete never reaches Default with the workspace permissions on', async () => {
+    const ws = await createWorkspace({ ownerId: OWNER, editorsCanPush: true, shareOwnerCredits: true });
+    await signInAs(OWNER);
+    const { DELETE } = await workspaceRoute();
+    // A project arrives right after the route's first "move projects out"
+    // statement, just before its delete runs.
+    const realDb = (await import('@/db')).getDb();
+    const original = realDb.delete.bind(realDb);
+    let first = true;
+    const spy = vi.spyOn(realDb, 'delete').mockImplementation(((table: Parameters<typeof original>[0]) => {
+      const query = original(table);
+      if (!first) return query;
+      first = false;
+      return {
+        where: async (...args: Parameters<typeof query.where>) => {
+          await createProject({ userId: OWNER, workspaceId: ws.id, editorsCanPush: true, shareOwnerCredits: true, name: 'late' });
+          return query.where(...args);
+        },
+      };
+    }) as never);
+    const res = await callRoute(DELETE, { method: 'DELETE', params: { id: ws.id } });
+    spy.mockRestore();
+    expect(res.status).toBe(200);
+    const late = (await db().select().from(projects)).find((p) => p.name === 'late')!;
+    expect(late).toMatchObject({ workspaceId: null, editorsCanPush: false, shareOwnerCredits: false });
+    expect(await db().select().from(workspaces)).toHaveLength(0);
   });
 });

@@ -2,9 +2,9 @@
  * PATCH  /api/workspaces/[id] — owner renames it or changes its
  *        workspace-wide permissions.
  * DELETE /api/workspaces/[id] — owner deletes it. Its projects move back to
- *        the owner's Default workspace (FK ON DELETE SET NULL) and its members
- *        lose access to them. Nothing else about the projects changes: they
- *        stay marked shared if they ever were.
+ *        the owner's Default workspace with the workspace's permissions
+ *        turned off, and its members lose access to them. They stay marked
+ *        shared if they ever were.
  */
 import { NextRequest, NextResponse } from 'next/server';
 import { eq } from 'drizzle-orm';
@@ -66,9 +66,29 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
 
   const moved = (await workspaceProjectIds(id)).length;
   const db = getDb();
-  // Its projects go back to Default without the workspace's permissions
-  // (the FK would only clear workspace_id).
-  await db.update(projects).set({ workspaceId: null, ...SWITCHES_OFF, updatedAt: new Date() }).where(eq(projects.workspaceId, id));
-  await db.delete(workspaces).where(eq(workspaces.id, id));
-  return NextResponse.json({ ok: true, movedToDefault: moved });
+  // Move its projects back to Default without the workspace's permissions,
+  // then delete it. The FK is RESTRICT, so if a project was created in or
+  // moved into the workspace between the two statements, the delete is
+  // refused and we go round again: a project only ever reaches Default
+  // through a write that also turns its switches off.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await db.update(projects).set({ workspaceId: null, ...SWITCHES_OFF, updatedAt: new Date() }).where(eq(projects.workspaceId, id));
+    try {
+      await db.delete(workspaces).where(eq(workspaces.id, id));
+      return NextResponse.json({ ok: true, movedToDefault: moved });
+    } catch (err) {
+      if (!isForeignKeyViolation(err)) throw err;
+    }
+  }
+  return NextResponse.json(
+    { error: 'Projects are being added to this workspace right now. Try again in a moment.' },
+    { status: 409 },
+  );
+}
+
+function isForeignKeyViolation(err: unknown): boolean {
+  const e = err as { code?: string; cause?: { code?: string }; message?: string } | null;
+  // 23001 restrict_violation (ON DELETE RESTRICT), 23503 foreign_key_violation.
+  const codes = new Set(['23001', '23503']);
+  return codes.has(e?.code ?? '') || codes.has(e?.cause?.code ?? '') || /foreign key|referenced from table/i.test(String(e?.message ?? ''));
 }

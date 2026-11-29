@@ -128,8 +128,10 @@ export const projects = pgTable('projects', {
   // ─── Workspaces (src/lib/workspaces.ts) ───────────────────────────────────
   /** The workspace this project lives in. NULL = its owner's Default
    *  workspace, which has no row: it is private and can't be shared. A
-   *  workspace's owner always owns every project in it (projects.userId). */
-  workspaceId: uuid('workspace_id').references(() => workspaces.id, { onDelete: 'set null' }),
+   *  workspace's owner always owns every project in it (projects.userId).
+   *  RESTRICT: a workspace is deleted only after its projects have been moved
+   *  out by code that also turns their switches off (never by the FK). */
+  workspaceId: uuid('workspace_id').references(() => workspaces.id, { onDelete: 'restrict' }),
   /** Clerk id of whoever created the project. Differs from userId when a
    *  workspace member created it in someone else's workspace. NULL on
    *  projects created before workspaces (the owner). */

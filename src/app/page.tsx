@@ -1747,7 +1747,7 @@ export default function LandingV2() {
         workspace_create_not_allowed: { title: "Can't create projects there", description: "The workspace's owner hasn't allowed members to create projects in it." },
         workspace_owner_limit: { title: "Workspace is full", description: "This workspace's owner has reached their plan's project limit." },
         workspace_byoc_owner_only: { title: 'Choose a different backend', description: 'Bring your own Convex is only available to the workspace owner. Choose Managed or No backend.' },
-        workspace_cross_site: { title: 'Start from Botflow', description: 'For your safety, projects in a workspace can only be started from Botflow itself. Pick the workspace below and try again.' },
+        workspace_cross_site: { title: 'Please try again', description: 'For your safety, a project in a workspace can only be started from this page. Pick the workspace under the prompt box and send it again.' },
         workspace_owner_swift_requires_pro: { title: "Swift isn't available in this workspace", description: "Swift projects need the workspace owner to be on Pro or Max." },
         workspace_owner_convex_requires_pro: { title: "Managed backends aren't available in this workspace", description: "The workspace owner's plan doesn't include a Botflow-managed backend. Choose No backend." },
         workspace_owner_convex_limit_reached: { title: 'Workspace backend limit reached', description: "The workspace owner has used all of their plan's managed backends. Choose No backend, or ask them to free one." },
@@ -1837,6 +1837,9 @@ export default function LandingV2() {
         if (storedName) setProjectName(storedName);
       }
     }
+    // A creation restored after sign-in that targets a workspace waits for the
+    // workspace list, so it's judged by that workspace's rules.
+    if (isSignedIn && pendingParams?.get('workspaceId') && workspaces === null) return;
     if (isSignedIn && pendingParams) {
       setShowAuthDialog(false);
       const cloudForAll = process.env.NEXT_PUBLIC_ALLOW_CLOUD_CONVEX_FOR_ALL === 'true';
@@ -1848,7 +1851,7 @@ export default function LandingV2() {
         && !hasConvexOAuth;
       setProjectStep(needsConvex ? 'convex' : 'name');
     }
-  }, [isSignedIn, pendingParams, userTier, convexBackendType, hasConvexOAuth, ownerCapabilities]);
+  }, [isSignedIn, pendingParams, userTier, convexBackendType, hasConvexOAuth, ownerCapabilities, workspaces]);
 
   const orgJsonLd = {
     '@context': 'https://schema.org',

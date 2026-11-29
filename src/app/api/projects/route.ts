@@ -243,7 +243,11 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    if (target.workspaceId) await resyncWorkspaceSwitches(newProject.id);
+    if (target.workspaceId) {
+      await resyncWorkspaceSwitches(newProject.id);
+      const [fresh] = await db.select().from(projects).where(eq(projects.id, newProject.id)).limit(1);
+      return NextResponse.json(fresh ?? newProject, { status: 201 });
+    }
     return NextResponse.json(newProject, { status: 201 });
   } catch (err) {
     console.error(err);

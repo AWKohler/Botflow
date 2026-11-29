@@ -37,8 +37,10 @@ everyone in it can open every project in it and create new ones. Code:
   behind. The owner can turn them on again from the project's share sheet.
 - **Mirror races**: after creating a project in a workspace or moving one in,
   a second statement re-copies the switches from the workspace
-  (`resyncWorkspaceSwitches`), so a switch change committing concurrently
-  can't be missed.
+  (`resyncWorkspaceSwitches`), which closes the window for a switch change
+  committing concurrently (a microseconds-wide in-server interleaving
+  remains, as it does for the INSERT itself; it only matters to an older
+  deployment reading the mirror).
 - **Limits under concurrency**: count and insert are separate statements, so
   after inserting, a create re-counts the owner's live projects and deletes
   itself if over (`projectWithinOwnerLimit`). Of creates that together
@@ -54,7 +56,9 @@ everyone in it can open every project in it and create new ones. Code:
   they own (a project never changes owner). Workspaces shared with you are
   never a destination.
 - **Deleting a workspace** moves its projects back to the owner's Default
-  (`ON DELETE SET NULL`); members lose access.
+  with its permissions turned off; members lose access. The FK is `ON DELETE
+  RESTRICT`, so a project that arrived between that move and the delete
+  makes the delete fail and the route goes round again.
 
 ## Sandboxes and personal credentials
 

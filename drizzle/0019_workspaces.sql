@@ -35,7 +35,9 @@ CREATE INDEX IF NOT EXISTS "workspace_members_workspace_id_idx" ON "workspace_me
 CREATE INDEX IF NOT EXISTS "workspace_members_user_id_idx" ON "workspace_members" USING btree ("user_id");
 CREATE INDEX IF NOT EXISTS "workspace_members_invited_email_idx" ON "workspace_members" USING btree ("invited_email");
 
--- Deleting a workspace sends its projects back to their owner's Default.
-ALTER TABLE "projects" ADD COLUMN IF NOT EXISTS "workspace_id" uuid REFERENCES "workspaces"("id") ON DELETE SET NULL;
+-- RESTRICT: the app moves a workspace's projects back to their owner's
+-- Default (turning off the workspace's permissions on them) before deleting
+-- the workspace, and the database refuses the delete if one arrived since.
+ALTER TABLE "projects" ADD COLUMN IF NOT EXISTS "workspace_id" uuid REFERENCES "workspaces"("id") ON DELETE RESTRICT;
 ALTER TABLE "projects" ADD COLUMN IF NOT EXISTS "created_by" text;
 CREATE INDEX IF NOT EXISTS "projects_workspace_id_idx" ON "projects" USING btree ("workspace_id");
