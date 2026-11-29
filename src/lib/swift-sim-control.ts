@@ -350,9 +350,9 @@ export function formatBuildWaitOutcome(outcome: SimBuildWaitOutcome): {
       ok: false,
       status: "workspace-closed",
       message:
-        "No open workspace picked up the simulator start request within 30 seconds — " +
-        "the user's workspace tab is closed or hidden. The request stays pending for 5 minutes; " +
-        "tell the user to open (or focus) the project workspace to run the build.",
+        "No open editor picked up the simulator start request within 30 seconds — " +
+        "the user's editor tab is closed or hidden. The request stays pending for 5 minutes; " +
+        "tell the user to open (or focus) the project's editor to run the build.",
     };
   }
   if (!outcome.completed) {
@@ -360,7 +360,7 @@ export function formatBuildWaitOutcome(outcome: SimBuildWaitOutcome): {
       ok: false,
       status: "timeout",
       message:
-        "The workspace picked up the request but the build did not finish within the wait window " +
+        "The editor picked up the request but the build did not finish within the wait window " +
         "(large builds and queued simulator slots can take a while). It may still be running — " +
         "call get_simulator_status to check; it includes the last build's outcome once done.",
     };
@@ -387,7 +387,7 @@ export function formatBuildWaitOutcome(outcome: SimBuildWaitOutcome): {
     status: "build-succeeded",
     message:
       `Build succeeded with ${warnings.length} warning(s). ` +
-      "The app is installing and launching on the simulator in the user's workspace." +
+      "The app is installing and launching on the simulator in the user's editor." +
       (warnings.length > 0
         ? " Consider addressing the warnings below if they are relevant to your change."
         : ""),
@@ -436,7 +436,7 @@ export async function getSimulatorStatus(projectId: string): Promise<{
       : null,
     note:
       actual === null
-        ? "No recent state reported by the workspace — the simulator is stopped or the user's workspace tab is closed."
-        : "State as reported by the user's open workspace.",
+        ? "No recent state reported by the editor — the simulator is stopped or the user's editor tab is closed."
+        : "State as reported by the user's open editor.",
   };
 }

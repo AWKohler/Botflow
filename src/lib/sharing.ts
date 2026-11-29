@@ -114,7 +114,7 @@ export async function sendInviteEmail(opts: {
       <div style="font-family:-apple-system,'Segoe UI',sans-serif;max-width:520px;margin:0 auto;padding:24px;color:#2f2f31">
         <h2 style="font-size:18px;margin:0 0 12px">${escapeHtml(opts.inviterName)} shared a project with you</h2>
         <p style="font-size:14px;line-height:1.6;margin:0 0 8px">
-          <strong>${escapeHtml(opts.projectName)}</strong> on Botflow — you can open the workspace,
+          <strong>${escapeHtml(opts.projectName)}</strong> on Botflow: open the project,
           chat with your own AI agent, and edit the app together.
         </p>
         <p style="font-size:14px;line-height:1.6;margin:0 0 20px">${lead}</p>
@@ -126,6 +126,41 @@ export async function sendInviteEmail(opts: {
     text: `${opts.inviterName} shared "${opts.projectName}" with you on Botflow. ${lead} ${link}`,
   });
   if (!ok) console.warn('[sharing] invite email failed:', error);
+}
+
+export async function sendWorkspaceInviteEmail(opts: {
+  to: string;
+  inviterName: string;
+  workspaceName: string;
+  /** True when the invitee already has an account (added instantly). */
+  existingUser: boolean;
+}): Promise<void> {
+  const appUrl = process.env.NEXT_PUBLIC_APP_URL ?? 'https://botflow.io';
+  const link = opts.existingUser
+    ? `${appUrl}/projects`
+    : `${appUrl}/sign-up?redirect_url=${encodeURIComponent('/projects')}`;
+  const cta = opts.existingUser ? 'Open your projects' : 'Create your account';
+  const lead = opts.existingUser
+    ? `You can now open every project in it and create new ones. Find it on your projects page.`
+    : `Create a Botflow account with this email address and the workspace will be waiting for you.`;
+  const { ok, error } = await sendEmail({
+    to: opts.to,
+    subject: `${opts.inviterName} invited you to the "${opts.workspaceName}" workspace on Botflow`,
+    html: `
+      <div style="font-family:-apple-system,'Segoe UI',sans-serif;max-width:520px;margin:0 auto;padding:24px;color:#2f2f31">
+        <h2 style="font-size:18px;margin:0 0 12px">${escapeHtml(opts.inviterName)} invited you to a workspace</h2>
+        <p style="font-size:14px;line-height:1.6;margin:0 0 8px">
+          <strong>${escapeHtml(opts.workspaceName)}</strong> on Botflow: build its apps together, each with your own AI agent.
+        </p>
+        <p style="font-size:14px;line-height:1.6;margin:0 0 20px">${lead}</p>
+        <a href="${link}" style="display:inline-block;background:#1d52f1;color:#fff;text-decoration:none;font-size:14px;font-weight:600;padding:10px 18px;border-radius:10px">${cta}</a>
+        <p style="font-size:12px;color:#8a8a8e;margin:24px 0 0">
+          Invites expire after 14 days. If you weren't expecting this, you can ignore it.
+        </p>
+      </div>`,
+    text: `${opts.inviterName} invited you to the "${opts.workspaceName}" workspace on Botflow. ${lead} ${link}`,
+  });
+  if (!ok) console.warn('[sharing] workspace invite email failed:', error);
 }
 
 function escapeHtml(s: string): string {

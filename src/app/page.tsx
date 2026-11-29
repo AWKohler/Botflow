@@ -234,7 +234,7 @@
 //     icon: Github,
 //     title: 'GitHub built in',
 //     description:
-//       'Push to GitHub without leaving your workspace. Commit, push, pull — version control from the start.',
+//       'Push to GitHub without leaving the editor. Commit, push, pull — version control from the start.',
 //   },
 //   {
 //     icon: Layers,
@@ -783,7 +783,7 @@
 //               {
 //                 logo: <Github className="h-8 w-8 text-[var(--sand-text)]" />,
 //                 name: 'GitHub',
-//                 desc: 'Version control and collaboration. Connect a repo, push commits, and pull updates from the workspace.',
+//                 desc: 'Version control and collaboration. Connect a repo, push commits, and pull updates from the editor.',
 //               },
 //               {
 //                 logo: (
@@ -1029,6 +1029,8 @@ import { Convex } from '@/components/icons/convex';
 import { Anthropic } from '@/components/icons/anthropic';
 import { OpenAI } from '@/components/icons/openai';
 import { Swift } from '@/components/icons/swift';
+import { WorkspacePicker } from '@/components/workspaces/workspace-picker';
+import { DEFAULT_WORKSPACE_ID, useWorkspaces } from '@/components/workspaces/use-workspaces';
 import { Instrument_Serif } from 'next/font/google';
 import {
   isManagedConvexEnabled,
@@ -1208,7 +1210,7 @@ const features = [
     title: 'GitHub built in',
     shortTitle: 'GitHub',
     description:
-      'Push to GitHub without leaving your workspace. Commit, push, pull — version control from the start.',
+      'Push to GitHub without leaving the editor. Commit, push, pull — version control from the start.',
   },
   {
     icon: Layers,
@@ -1332,16 +1334,22 @@ const HERO_MESSAGES: React.ComponentProps<typeof WorkspaceMockup>['messages'] = 
 export default function LandingV2() {
   const router = useRouter();
   const { isSignedIn, user } = useUser();
+  // Where the new project goes. The picker shows only when the user can
+  // create in two or more workspaces; otherwise it's always their Default.
+  const { workspaces, failed: workspacesFailed } = useWorkspaces(Boolean(isSignedIn));
+  const creatableWorkspaces = useMemo(() => (workspaces ?? []).filter((w) => w.canCreate), [workspaces]);
+  const [workspaceId, setWorkspaceId] = useState<string>(DEFAULT_WORKSPACE_ID);
+  useEffect(() => {
+    // Linked from a workspace on the projects page (?workspace=<id>).
+    const wanted = new URLSearchParams(window.location.search).get('workspace');
+    if (wanted && creatableWorkspaces.some((w) => w.id === wanted)) setWorkspaceId(wanted);
+  }, [creatableWorkspaces]);
   // Beta access is available immediately from Clerk metadata. Paid access is
   // resolved from the same authoritative tier endpoint used by server gates.
   const isBetaUser = (user?.publicMetadata as { isBeta?: boolean } | undefined)?.isBeta === true;
   const SWIFT_ORANGE = '#f46a13';
   const [prompt, setPrompt] = useState('');
-  const [platform, setPlatform] = useState<ProjectPlatform>('sandboxed-web');
-  // Accent that frames the prompt box for the selected platform: neutral sand
-  // for Web (1px), Swift orange and thicker (2px) when Swift is selected.
-  const promptFrameColor = platform === 'swift' ? SWIFT_ORANGE : 'var(--sand-border)';
-  const promptFrameWidth = platform === 'swift' ? 2 : 1;
+  const [platformChoice, setPlatform] = useState<ProjectPlatform>('sandboxed-web');
   const [model, setModel] = useState<ModelId>(DEFAULT_MODEL_ID);
   const { toast } = useToast();
   const [hasOpenAIKey, setHasOpenAIKey] = useState<boolean | null>(null);
@@ -1351,18 +1359,43 @@ export default function LandingV2() {
   const [hasCodexOAuth, setHasCodexOAuth] = useState<boolean | null>(null);
   const [hasFireworksKey, setHasFireworksKey] = useState<boolean | null>(null);
   const [userTier, setUserTier] = useState<'free' | 'pro' | 'max'>('free');
-  const hasSwiftAccess =
-    isSwiftPlatformEnabled() &&
-    (isBetaUser || userTier === 'pro' || userTier === 'max');
+  // Creating in someone else's workspace: the project is theirs, so what it
+  // may use follows THEIR plan (the server checks the same thing).
+  const ownerCapabilities =
+    creatableWorkspaces.find((w) => w.id === workspaceId && w.role === 'editor')?.creation ?? null;
+  const hasSwiftAccess = ownerCapabilities
+    ? ownerCapabilities.swift
+    : isSwiftPlatformEnabled() && (isBetaUser || userTier === 'pro' || userTier === 'max');
+  // The platform actually used: Swift only where it's available (e.g. chosen
+  // in a paid owner's workspace, then back in a free user's Default).
+  const platform: ProjectPlatform = platformChoice === 'swift' && !hasSwiftAccess ? 'sandboxed-web' : platformChoice;
+  // Accent that frames the prompt box for the selected platform: neutral sand
+  // for Web (1px), Swift orange and thicker (2px) when Swift is selected.
+  const promptFrameColor = platform === 'swift' ? SWIFT_ORANGE : 'var(--sand-border)';
+  const promptFrameWidth = platform === 'swift' ? 2 : 1;
+
   const [hasConvexOAuth, setHasConvexOAuth] = useState<boolean | null>(null);
   // Until the first settings fetch returns we do not know what is connected,
   // so the hero shows placeholders rather than "Connect …" calls to action
   // that would flip to "… connected" a moment later.
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const connectionsPending = Boolean(isSignedIn) && !settingsLoaded;
-  const [convexBackendType, setConvexBackendType] = useState<'platform' | 'user' | 'none' | 'muhkoo'>(
+  // The user's own backend preference (saved). In someone else's workspace a
+  // separate, unsaved choice applies instead, limited to what the owner's
+  // plan allows, so switching back to Default finds the preference intact.
+  const [backendPref, setConvexBackendType] = useState<'platform' | 'user' | 'none' | 'muhkoo'>(
     () => (isManagedConvexEnabled() ? 'platform' : 'none'),
   );
+  const [sharedBackendChoice, setSharedBackendChoice] = useState<'platform' | 'none' | 'muhkoo' | null>(null);
+  useEffect(() => setSharedBackendChoice(null), [workspaceId]);
+  const convexBackendType: 'platform' | 'user' | 'none' | 'muhkoo' = (() => {
+    if (!ownerCapabilities) return backendPref;
+    const fallback = ownerCapabilities.managedConvex ? 'platform' : 'none';
+    const choice = sharedBackendChoice ?? backendPref;
+    if (choice === 'none') return 'none';
+    if (choice === 'muhkoo') return ownerCapabilities.muhkoo ? 'muhkoo' : fallback;
+    return fallback; // 'platform', or the user's own Convex, which can't back someone else's project
+  })();
   const [showConvexSelector, setShowConvexSelector] = useState(false);
   const [convexConnecting, setConvexConnecting] = useState(false);
   const convexSelectorRef = useRef<HTMLDivElement>(null);
@@ -1421,9 +1454,10 @@ export default function LandingV2() {
   // global override flag is set. The /start route enforces the same rule
   // server-side; this flag is only used to gray out the option in the UI
   // and route the user to the upgrade tab on click.
-  const managedBackendLocked =
-    userTier === 'free' &&
-    process.env.NEXT_PUBLIC_ALLOW_CLOUD_CONVEX_FOR_ALL !== 'true';
+  const managedBackendLocked = ownerCapabilities
+    ? !ownerCapabilities.managedConvex
+    : userTier === 'free' && process.env.NEXT_PUBLIC_ALLOW_CLOUD_CONVEX_FOR_ALL !== 'true';
+
   // Global kill switch (NEXT_PUBLIC_DISABLE_MANAGED_CONVEX): when off, the
   // managed option is hidden entirely and only BYOC / No Backend remain.
   const managedConvexEnabled = isManagedConvexEnabled();
@@ -1496,6 +1530,9 @@ export default function LandingV2() {
     params.set('visibility', 'public');
     params.set('platform', platform);
     params.set('model', model);
+    if (workspaceId !== DEFAULT_WORKSPACE_ID && creatableWorkspaces.some((w) => w.id === workspaceId)) {
+      params.set('workspaceId', workspaceId);
+    }
     const defaultName = prompt.trim() ? prompt.trim().slice(0, 48) : 'New Project';
     params.set('name', defaultName);
     setPendingParams(params);
@@ -1510,7 +1547,10 @@ export default function LandingV2() {
     }
     const cloudForAll = process.env.NEXT_PUBLIC_ALLOW_CLOUD_CONVEX_FOR_ALL === 'true';
     // No-backend projects don't need Convex at all — skip the OAuth gate entirely.
-    const needsConvexStep = convexBackendType !== 'none'
+    // In someone else's workspace a backend is either theirs (managed) or
+    // none, never the creator's own Convex account: nothing to connect.
+    const needsConvexStep = !ownerCapabilities
+      && convexBackendType !== 'none'
       && convexBackendType !== 'muhkoo'
       && ((!cloudForAll && userTier === 'free') || convexBackendType === 'user' || !isManagedConvexEnabled())
       && !hasConvexOAuth;
@@ -1520,7 +1560,7 @@ export default function LandingV2() {
   const handleSend = useCallback(() => {
     start(Boolean(isSignedIn));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isSignedIn, prompt, platform, model, userTier, convexBackendType, hasConvexOAuth, pendingImages.length]);
+  }, [isSignedIn, prompt, platform, model, userTier, convexBackendType, hasConvexOAuth, pendingImages.length, workspaceId, creatableWorkspaces, ownerCapabilities]);
 
   const handleCreateProject = async () => {
     if (!pendingParams) return;
@@ -1703,6 +1743,14 @@ export default function LandingV2() {
         managed_convex_disabled: { title: 'Managed Convex unavailable', description: 'New projects use Bring Your Own Convex or No Backend. Connect your free Convex account to add a backend.' },
         convex_requires_pro: { title: 'Managed Convex requires Pro or Max', description: 'Upgrade to Pro or Max to create projects with a Botflow-managed Convex backend, or choose "No Backend".' },
         swift_requires_pro: { title: 'Swift requires Pro or Max', description: 'Upgrade to Pro or Max to create native Swift projects.' },
+        workspace_not_found: { title: 'Workspace unavailable', description: "That workspace no longer exists, or you're no longer a member of it." },
+        workspace_create_not_allowed: { title: "Can't create projects there", description: "The workspace's owner hasn't allowed members to create projects in it." },
+        workspace_owner_limit: { title: "Workspace is full", description: "This workspace's owner has reached their plan's project limit." },
+        workspace_byoc_owner_only: { title: 'Choose a different backend', description: 'Bring your own Convex is only available to the workspace owner. Choose Managed or No backend.' },
+        workspace_cross_site: { title: 'Please try again', description: 'For your safety, a project in a workspace can only be started from this page. Pick the workspace under the prompt box and send it again.' },
+        workspace_owner_swift_requires_pro: { title: "Swift isn't available in this workspace", description: "Swift projects need the workspace owner to be on Pro or Max." },
+        workspace_owner_convex_requires_pro: { title: "Managed backends aren't available in this workspace", description: "The workspace owner's plan doesn't include a Botflow-managed backend. Choose No backend." },
+        workspace_owner_convex_limit_reached: { title: 'Workspace backend limit reached', description: "The workspace owner has used all of their plan's managed backends. Choose No backend, or ask them to free one." },
       };
       const errMsg = errorMessages[errorParam] ?? { title: 'Error', description: 'Something went wrong creating your project.' };
       toast(errMsg);
@@ -1775,6 +1823,9 @@ export default function LandingV2() {
         const storedParamsObj = new URLSearchParams(storedParams);
         const storedModel = storedParamsObj.get('model');
         const storedPlatform = storedParamsObj.get('platform');
+        // The workspace chosen before signing in (applied once the list loads).
+        const storedWorkspace = storedParamsObj.get('workspaceId');
+        if (storedWorkspace) setWorkspaceId(storedWorkspace);
         if (storedModel) {
           setModel(resolveModelId(storedModel));
         }
@@ -1786,16 +1837,22 @@ export default function LandingV2() {
         if (storedName) setProjectName(storedName);
       }
     }
+    // A creation restored after sign-in that targets a workspace waits for the
+    // workspace list, so it's judged by that workspace's rules.
+    // (If the list can't load, carry on: the server checks the workspace.)
+    if (isSignedIn && pendingParams?.get('workspaceId') && workspaces === null && !workspacesFailed) return;
     if (isSignedIn && pendingParams) {
       setShowAuthDialog(false);
       const cloudForAll = process.env.NEXT_PUBLIC_ALLOW_CLOUD_CONVEX_FOR_ALL === 'true';
-      const needsConvex = convexBackendType !== 'none'
+      // Same rule as start(): nothing to connect in someone else's workspace.
+      const needsConvex = !ownerCapabilities
+        && convexBackendType !== 'none'
         && convexBackendType !== 'muhkoo'
         && ((!cloudForAll && userTier === 'free') || convexBackendType === 'user' || !isManagedConvexEnabled())
         && !hasConvexOAuth;
       setProjectStep(needsConvex ? 'convex' : 'name');
     }
-  }, [isSignedIn, pendingParams, userTier, convexBackendType, hasConvexOAuth]);
+  }, [isSignedIn, pendingParams, userTier, convexBackendType, hasConvexOAuth, ownerCapabilities, workspaces, workspacesFailed]);
 
   const orgJsonLd = {
     '@context': 'https://schema.org',
@@ -2142,6 +2199,14 @@ export default function LandingV2() {
                                 <button
                                   type="button"
                                   onClick={() => {
+                                    if (managedBackendLocked && ownerCapabilities) {
+                                      toast({
+                                        title: "Not available in this workspace",
+                                        description: "The workspace owner's plan doesn't include a Botflow-managed backend.",
+                                      });
+                                      setShowConvexSelector(false);
+                                      return;
+                                    }
                                     if (managedBackendLocked) {
                                       toast({
                                         title: 'Pro plan required',
@@ -2151,7 +2216,10 @@ export default function LandingV2() {
                                       setShowConvexSelector(false);
                                       return;
                                     }
-                                    void saveBackendPreference('platform');
+                                    // In someone else's workspace the owner's plan decides; it
+                                    // isn't saved as this user's own preference.
+                                    if (ownerCapabilities) setSharedBackendChoice('platform');
+                                    else void saveBackendPreference('platform');
                                     setShowConvexSelector(false);
                                   }}
                                   className={cn(
@@ -2173,7 +2241,7 @@ export default function LandingV2() {
                                     </div>
                                     <div className="text-xs text-[var(--sand-text-muted)] mt-0.5">
                                       {managedBackendLocked
-                                        ? 'Upgrade to Pro for managed Convex'
+                                        ? ownerCapabilities ? "Not on this workspace owner's plan" : 'Upgrade to Pro for managed Convex'
                                         : 'We handle infrastructure & scaling'}
                                     </div>
                                   </div>
@@ -2182,6 +2250,7 @@ export default function LandingV2() {
                                   )}
                                 </button>
                                 )}
+                                {!ownerCapabilities && (
                                 <button
                                   type="button"
                                   onClick={() => { void saveBackendPreference('user'); setShowConvexSelector(false); }}
@@ -2199,9 +2268,14 @@ export default function LandingV2() {
                                   </div>
                                   {convexBackendType === 'user' && <Check className="h-4 w-4 text-[var(--sand-text)] ml-auto mt-0.5 shrink-0" />}
                                 </button>
+                                )}
                                 <button
                                   type="button"
-                                  onClick={() => { void saveBackendPreference('none'); setShowConvexSelector(false); }}
+                                  onClick={() => {
+                                    if (ownerCapabilities) setSharedBackendChoice('none');
+                                    else void saveBackendPreference('none');
+                                    setShowConvexSelector(false);
+                                  }}
                                   className={cn(
                                     'flex w-full items-start gap-2.5 px-3 py-2.5 text-sm transition text-left border-t border-[var(--sand-border)]',
                                     convexBackendType === 'none' ? 'bg-[var(--sand-elevated)]' : 'hover:bg-[var(--sand-elevated)]',
@@ -2214,10 +2288,14 @@ export default function LandingV2() {
                                   </div>
                                   {convexBackendType === 'none' && <Check className="h-4 w-4 text-[var(--sand-text)] ml-auto mt-0.5 shrink-0" />}
                                 </button>
-                                {isBetaUser && platform === 'sandboxed-web' && (
+                                {(ownerCapabilities ? ownerCapabilities.muhkoo : isBetaUser) && platform === 'sandboxed-web' && (
                                   <button
                                     type="button"
-                                    onClick={() => { setConvexBackendType('muhkoo'); setShowConvexSelector(false); }}
+                                    onClick={() => {
+                                      if (ownerCapabilities) setSharedBackendChoice('muhkoo');
+                                      else setConvexBackendType('muhkoo');
+                                      setShowConvexSelector(false);
+                                    }}
                                     className={cn(
                                       'flex w-full items-start gap-2.5 px-3 py-2.5 text-sm transition text-left border-t border-[var(--sand-border)]',
                                       convexBackendType === 'muhkoo' ? 'bg-[var(--sand-elevated)]' : 'hover:bg-[var(--sand-elevated)]',
@@ -2270,6 +2348,14 @@ export default function LandingV2() {
                     </div>
                   </div>
                 </div>
+                {isSignedIn && creatableWorkspaces.length >= 2 && (
+                  <WorkspacePicker
+                    className="mt-2 flex justify-start"
+                    workspaces={creatableWorkspaces}
+                    value={workspaceId}
+                    onChange={setWorkspaceId}
+                  />
+                )}
               </div>
             </Reveal>
 
@@ -2656,7 +2742,7 @@ export default function LandingV2() {
               {
                 logo: <Github className="h-8 w-8 text-[var(--sand-text)]" />,
                 name: 'GitHub',
-                desc: 'Version control and collaboration. Connect a repo, push commits, and pull updates from the workspace.',
+                desc: 'Version control and collaboration. Connect a repo, push commits, and pull updates from the editor.',
               },
               {
                 logo: (

@@ -125,6 +125,17 @@ export const projects = pgTable('projects', {
    *  be in flight (longer than any route can live), cleared when it ends.
    *  Nobody else is admitted while it's in the future. */
   credentialWriteUntil: timestamp('credential_write_until'),
+  // ─── Workspaces (src/lib/workspaces.ts) ───────────────────────────────────
+  /** The workspace this project lives in. NULL = its owner's Default
+   *  workspace, which has no row: it is private and can't be shared. A
+   *  workspace's owner always owns every project in it (projects.userId).
+   *  RESTRICT: a workspace is deleted only after its projects have been moved
+   *  out by code that also turns their switches off (never by the FK). */
+  workspaceId: uuid('workspace_id').references(() => workspaces.id, { onDelete: 'restrict' }),
+  /** Clerk id of whoever created the project. Differs from userId when a
+   *  workspace member created it in someone else's workspace. NULL on
+   *  projects created before workspaces (the owner). */
+  createdBy: text('created_by'),
   // Soft delete — null means active. Set for Pro/Max users on delete; Free = immediate hard delete.
   deletedAt: timestamp('deleted_at'),
   // ─── Reaper / lifecycle fields ────────────────────────────────────────────
@@ -207,6 +218,7 @@ export const projects = pgTable('projects', {
   publicSlugUnique: uniqueIndex('projects_public_slug_unique').on(t.publicSlug),
   reapStageIdx: index('projects_reap_stage_idx').on(t.reapStage),
   starCountIdx: index('projects_star_count_idx').on(t.starCount),
+  workspaceIdIdx: index('projects_workspace_id_idx').on(t.workspaceId),
 }));
 
 export type Project = typeof projects.$inferSelect;
@@ -265,6 +277,63 @@ export const projectMembers = pgTable('project_members', {
 
 export type ProjectMember = typeof projectMembers.$inferSelect;
 export type NewProjectMember = typeof projectMembers.$inferInsert;
+
+// ─── Workspaces (src/lib/workspaces.ts) ─────────────────────────────────────
+// A named group of projects that can be shared as a whole. Every user also
+// has a Default workspace that has NO row (projects.workspace_id IS NULL):
+// it is private and can't be shared or renamed. The owner of a workspace owns
+// every project in it, including ones members created.
+export const workspaces = pgTable('workspaces', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  /** Clerk user id. */
+  ownerId: text('owner_id').notNull(),
+  name: text('name').notNull(),
+  // ─── Workspace-wide permissions (owner-set) ───────────────────────────────
+  /** Members may create projects in this workspace (owned by the owner,
+   *  counted against the owner's plan). */
+  membersCanCreate: boolean('members_can_create').notNull().default(true),
+  // These replace the per-project share switches of the same names for every
+  // project in the workspace (applied in requireProjectAccess).
+  editorsCanPush: boolean('editors_can_push').notNull().default(false),
+  editorsManageBackend: boolean('editors_manage_backend').notNull().default(false),
+  shareOwnerCredits: boolean('share_owner_credits').notNull().default(false),
+  /** First time anyone besides the owner was invited. Sticky, like
+   *  projects.shared_at: every project created in or moved into it is
+   *  treated as shared. */
+  sharedAt: timestamp('shared_at'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+}, (t) => ({
+  ownerIdIdx: index('workspaces_owner_id_idx').on(t.ownerId),
+}));
+
+export type Workspace = typeof workspaces.$inferSelect;
+export type NewWorkspace = typeof workspaces.$inferInsert;
+
+// One row per (workspace, invited person); same lifecycle as project_members.
+// Active members can open every project in the workspace as editors.
+export const workspaceMembers = pgTable('workspace_members', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  workspaceId: uuid('workspace_id').notNull().references(() => workspaces.id, { onDelete: 'cascade' }),
+  /** Clerk user id; NULL while the invite is pending signup. */
+  userId: text('user_id'),
+  /** Normalized (lowercased, trimmed) email the invite targeted. */
+  invitedEmail: text('invited_email').notNull(),
+  role: text('role').notNull().default('editor'), // 'editor' (owner is workspaces.ownerId)
+  status: text('status').notNull().default('pending'), // 'pending' | 'active' | 'revoked'
+  invitedBy: text('invited_by').notNull(),
+  invitedAt: timestamp('invited_at').defaultNow().notNull(),
+  acceptedAt: timestamp('accepted_at'),
+  revokedAt: timestamp('revoked_at'),
+}, (t) => ({
+  workspaceEmailUnique: uniqueIndex('workspace_members_workspace_email_unique').on(t.workspaceId, t.invitedEmail),
+  workspaceIdIdx: index('workspace_members_workspace_id_idx').on(t.workspaceId),
+  userIdIdx: index('workspace_members_user_id_idx').on(t.userId),
+  invitedEmailIdx: index('workspace_members_invited_email_idx').on(t.invitedEmail),
+}));
+
+export type WorkspaceMember = typeof workspaceMembers.$inferSelect;
+export type NewWorkspaceMember = typeof workspaceMembers.$inferInsert;
 
 // Per-file version history for INSTRUMENTED writes (editor saves + Botflow
 // agent write tools) — the conflict-safety backstop (plan §6.5). In-sandbox

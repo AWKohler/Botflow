@@ -112,7 +112,7 @@ const buildComparison = (
 const faqs = [
   {
     q: 'Can I start without a credit card?',
-    a: 'Yes. The Free plan lets you build, run, and ship real projects without entering any payment info. You can always upgrade later from inside the workspace.',
+    a: 'Yes. The Free plan lets you build, run, and ship real projects without entering any payment info. You can always upgrade later from inside the editor.',
   },
   {
     q: 'Do I have to use Botflow\'s AI credits?',

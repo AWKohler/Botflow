@@ -278,7 +278,7 @@ export async function POST(
       ok: false,
       status: 'dismissed',
       message:
-        'User declined to connect Stripe. The modal was dismissed and no account was linked. Do not retry automatically. Continue with the rest of the implementation and tell the user they can set up Stripe later from the workspace.',
+        'User declined to connect Stripe. The modal was dismissed and no account was linked. Do not retry automatically. Continue with the rest of the implementation and tell the user they can set up Stripe later from the project editor.',
     });
   }
 
@@ -288,7 +288,7 @@ export async function POST(
     ok: false,
     status: 'timeout',
     message:
-      'The user has NOT completed Stripe OAuth yet — the connect modal is still open in their workspace; nothing was dismissed or declined. ' +
+      'The user has NOT completed Stripe OAuth yet — the connect modal is still open in their editor; nothing was dismissed or declined. ' +
       'Do NOT say the user dismissed or declined it. Continue with other work; when they finish connecting you will get a system note, ' +
       'or call this tool again later to resume waiting.',
   });

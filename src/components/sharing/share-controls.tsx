@@ -19,7 +19,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useUser } from "@/components/auth";
-import { UserPlus, Mail, Crown, X, Check, Loader2 } from "lucide-react";
+import { UserPlus, Mail, Crown, X, Check, Loader2, Layers } from "lucide-react";
 import { TextInput } from "@/components/ui/field";
 import { Switch } from "@/components/ui/switch";
 import { Button, buttonClass } from "@/components/ui/button";
@@ -41,7 +41,8 @@ export interface ActiveCollaborator {
 interface Member {
   id: string;
   userId: string | null;
-  email: string;
+  /** Owner's view only. */
+  email: string | null;
   status: "pending" | "active";
   role: string;
   tokenCapPct: number;
@@ -55,6 +56,9 @@ interface SharingState {
   editorsManageBackend: boolean;
   shareOwnerCredits: boolean;
   shareOwnerOauth: boolean;
+  /** The workspace the project lives in (not Default): everyone in it has
+   *  access, and its permissions apply instead of the switches below. */
+  workspace?: { id: string; name: string; memberCount: number } | null;
   members: Member[];
 }
 
@@ -128,7 +132,7 @@ function positionFrom(el: HTMLElement | null, gap = 8): AnchoredPosition | null 
 
 // ─── Avatar primitives ───────────────────────────────────────────────────────
 
-function AvatarDisc({
+export function AvatarDisc({
   id,
   name,
   imageUrl,
@@ -245,7 +249,7 @@ function CollaboratorStack({ collaborators }: { collaborators: ActiveCollaborato
 
 // ─── Toggle ──────────────────────────────────────────────────────────────────
 
-function Toggle({
+export function Toggle({
   checked,
   onChange,
   label,
@@ -393,7 +397,7 @@ function SharePopover({
         window.location.assign("/projects");
         return;
       }
-      toast({ title: "Access removed", description: m.email });
+      toast({ title: "Access removed", description: m.email ?? m.name });
       setConfirmingId(null);
       void reload();
     } finally {
@@ -445,7 +449,9 @@ function SharePopover({
         </div>
         <div className={cn("p-4 max-sm:px-5", phoneSheetBodyClass)}>
         <p className="mb-4 text-[13px] leading-relaxed text-muted max-sm:text-sm">
-          Invite collaborators by email. They can prompt their own agents in this workspace.
+          {state?.workspace
+            ? `Everyone in the ${state.workspace.name} workspace can work on this project.${isOwner ? " You can also invite someone to just this project." : ""}`
+            : "Invite collaborators by email. They can prompt their own agents in this project."}
         </p>
 
         {isOwner && tier !== null && !planAllowsSharing ? (
@@ -521,12 +527,31 @@ function SharePopover({
               </span>
             </div>
           )}
+          {state?.workspace && (
+            <a
+              href={`/projects?workspace=${state.workspace.id}`}
+              className="-mx-1.5 flex items-center gap-2.5 rounded-lg px-1.5 py-1 transition-colors hover:bg-elevated"
+            >
+              <span className="flex size-[26px] shrink-0 items-center justify-center rounded-full border border-border bg-surface text-muted">
+                <Layers size={13} />
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-sm text-fg">Everyone in {state.workspace.name}</span>
+                <span className="block truncate text-[11px] text-muted">
+                  {state.workspace.memberCount === 0
+                    ? "No members yet"
+                    : `${state.workspace.memberCount} ${state.workspace.memberCount === 1 ? "member" : "members"}`}
+                </span>
+              </span>
+              <span className="rounded-full border border-border px-2 py-0.5 text-[11px] font-medium text-muted">Workspace</span>
+            </a>
+          )}
           {state?.members.map((m) => (
             <div key={m.id} className="flex items-center gap-2.5 py-1 group">
-              <AvatarDisc id={m.userId ?? m.email} name={m.name} imageUrl={m.imageUrl} size={26} />
+              <AvatarDisc id={m.userId ?? m.email ?? m.id} name={m.name} imageUrl={m.imageUrl} size={26} />
               <span className="min-w-0 flex-1">
                 <span className="block text-sm text-fg truncate">{m.name}</span>
-                {m.name !== m.email && <span className="block text-[11px] text-muted truncate">{m.email}</span>}
+                {m.email && m.name !== m.email && <span className="block text-[11px] text-muted truncate">{m.email}</span>}
               </span>
               <span
                 className={cn(
@@ -580,14 +605,23 @@ function SharePopover({
               )}
             </div>
           ))}
-          {state && state.members.length === 0 && (
+          {state && state.members.length === 0 && !state.workspace && (
             <p className="text-xs text-muted py-1">
               {isOwner ? "Only you so far." : "No other collaborators yet."}
             </p>
           )}
         </div>
 
-        {isOwner && state && (
+        {isOwner && state?.workspace && (
+          <p className="border-t border-border pt-3 text-[12px] leading-snug text-muted">
+            What collaborators can do in this project (GitHub, backend, credits) is set for the whole{" "}
+            <a href={`/projects?workspace=${state.workspace.id}`} className="text-fg underline underline-offset-2">
+              {state.workspace.name}
+            </a>{" "}
+            workspace.
+          </p>
+        )}
+        {isOwner && state && !state.workspace && (
           <div className="border-t border-border pt-3 space-y-3">
             <Toggle
               checked={state.editorsCanPush}

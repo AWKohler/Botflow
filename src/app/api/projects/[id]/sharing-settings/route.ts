@@ -29,6 +29,16 @@ export async function PATCH(
 
   const access = await requireProjectAccess(id, userId, "owner");
   if (!access) return NextResponse.json({ error: "Not found" }, { status: 404 });
+  // A project in a workspace runs on the workspace's switches.
+  if (access.project.workspaceId) {
+    return NextResponse.json(
+      {
+        error: "This project's permissions are set for its whole workspace. Change them in the workspace's settings.",
+        code: "managed_by_workspace",
+      },
+      { status: 409 },
+    );
+  }
 
   const body = (await req.json().catch(() => null)) as {
     editorsCanPush?: boolean;

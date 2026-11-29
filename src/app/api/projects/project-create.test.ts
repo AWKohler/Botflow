@@ -47,9 +47,10 @@ describe('project count limit', () => {
     expect((await create({ platform: 'sandboxed-web' })).status).toBe(201);
   });
 
-  // KNOWN GAP: count-then-insert is not atomic. A burst of parallel creates
-  // all read the same count and all pass — each new project can cost a VM.
-  test.fails('parallel creates cannot overshoot the limit', async () => {
+  // Count-then-insert isn't atomic, so a burst of parallel creates can all
+  // pass the count; each then checks its rank after inserting and the ones
+  // past the limit delete themselves (projectWithinOwnerLimit).
+  test('parallel creates cannot overshoot the limit', async () => {
     await createUser({ id: 'free' });
     await signInAs('free');
     await createProject({ userId: 'free' });
