@@ -480,6 +480,22 @@ export function liveWorkspaceMembers(rows: WorkspaceMember[]): WorkspaceMember[]
   return rows.filter((m) => m.status !== 'revoked' && !inviteExpired(m));
 }
 
+/**
+ * A database error from the projects → workspaces reference: deleting a
+ * workspace that still has projects (23001 restrict_violation), or writing a
+ * project into a workspace that no longer exists (23503). drizzle wraps the
+ * driver error as `cause`.
+ */
+export function isWorkspaceReferenceError(err: unknown): boolean {
+  const pick = (e: unknown) => e as { code?: string; constraint?: string; message?: string; detail?: string } | null | undefined;
+  for (const e of [pick(err), pick((err as { cause?: unknown } | null)?.cause)]) {
+    if (!e) continue;
+    const text = `${e.constraint ?? ''} ${e.message ?? ''} ${e.detail ?? ''}`;
+    if ((e.code === '23001' || e.code === '23503') && /workspace/i.test(text)) return true;
+  }
+  return false;
+}
+
 /** Projects (not deleted) in a workspace. */
 export async function workspaceProjectIds(workspaceId: string): Promise<string[]> {
   const rows = await getDb()

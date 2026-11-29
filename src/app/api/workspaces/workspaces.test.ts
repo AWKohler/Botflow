@@ -738,3 +738,16 @@ describe('round 3 review fixes', () => {
     expect(await db().select().from(workspaces)).toHaveLength(0);
   });
 });
+
+describe('round 4 review fixes', () => {
+  test('writing a project into a workspace that no longer exists is recognised', async () => {
+    const { isWorkspaceReferenceError } = await import('@/lib/workspaces');
+    const err = await createProject({ userId: OWNER, workspaceId: '00000000-0000-4000-8000-0000000000aa' }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).not.toBeNull();
+    expect(isWorkspaceReferenceError(err)).toBe(true);
+    expect(isWorkspaceReferenceError(new Error('something else'))).toBe(false);
+  });
+});

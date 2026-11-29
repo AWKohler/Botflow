@@ -6,7 +6,7 @@ import { eq } from 'drizzle-orm';
 import { isConvexQuotaError, provisionConvexBackend } from '@/lib/convex-platform';
 import { getUserTierAndLimits, isBetaUser } from '@/lib/tier';
 import { countUserConvexProjects, countUserProjects, projectWithinOwnerLimit } from '@/lib/usage';
-import { creationColumns, resolveCreationTarget, resyncWorkspaceSwitches } from '@/lib/workspaces';
+import { creationColumns, isWorkspaceReferenceError, resolveCreationTarget, resyncWorkspaceSwitches } from '@/lib/workspaces';
 import { getUserCredentials, setUserCredentials, type UserCredentials } from '@/lib/user-credentials';
 import { isManagedConvexEnabled, normalizeProjectPlatform, type ProjectPlatform, type BackendType } from '@/lib/project-platform';
 import { resolveModelId } from '@/lib/agent/models';
@@ -462,6 +462,8 @@ export async function GET(request: Request) {
     if (visibility) workspaceUrl.searchParams.set('visibility', visibility);
     return NextResponse.redirect(workspaceUrl);
   } catch (err) {
+    // The workspace was deleted between the check and the insert (its FK).
+    if (isWorkspaceReferenceError(err)) return errorRedirect('workspace_not_found');
     console.error('Failed to start project:', err);
     return NextResponse.redirect(new URL('/', request.url));
   }

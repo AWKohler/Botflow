@@ -38,6 +38,11 @@ CREATE INDEX IF NOT EXISTS "workspace_members_invited_email_idx" ON "workspace_m
 -- RESTRICT: the app moves a workspace's projects back to their owner's
 -- Default (turning off the workspace's permissions on them) before deleting
 -- the workspace, and the database refuses the delete if one arrived since.
-ALTER TABLE "projects" ADD COLUMN IF NOT EXISTS "workspace_id" uuid REFERENCES "workspaces"("id") ON DELETE RESTRICT;
+ALTER TABLE "projects" ADD COLUMN IF NOT EXISTS "workspace_id" uuid;
+-- (Re)create the reference, so a database that got an earlier draft of this
+-- migration (ON DELETE SET NULL) ends up with RESTRICT too.
+ALTER TABLE "projects" DROP CONSTRAINT IF EXISTS "projects_workspace_id_fkey";
+ALTER TABLE "projects" DROP CONSTRAINT IF EXISTS "projects_workspace_id_workspaces_id_fk";
+ALTER TABLE "projects" ADD CONSTRAINT "projects_workspace_id_fkey" FOREIGN KEY ("workspace_id") REFERENCES "workspaces"("id") ON DELETE RESTRICT;
 ALTER TABLE "projects" ADD COLUMN IF NOT EXISTS "created_by" text;
 CREATE INDEX IF NOT EXISTS "projects_workspace_id_idx" ON "projects" USING btree ("workspace_id");

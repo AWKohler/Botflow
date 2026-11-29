@@ -47,6 +47,15 @@ async function run() {
     `SELECT count(*)::int AS n FROM information_schema.tables WHERE table_name IN ('workspaces', 'workspace_members')`,
   );
   console.log(`\nworkspace tables present: ${row.n === 2}`);
+  const [fk] = await sql.query(
+    `SELECT confdeltype FROM pg_constraint WHERE conrelid = 'projects'::regclass AND contype = 'f'
+       AND conkey = ARRAY[(SELECT attnum FROM pg_attribute WHERE attrelid = 'projects'::regclass AND attname = 'workspace_id')]::smallint[]`,
+  );
+  if (fk?.confdeltype !== 'r') {
+    console.error('projects.workspace_id is not ON DELETE RESTRICT:', fk);
+    process.exit(1);
+  }
+  console.log('projects.workspace_id: ON DELETE RESTRICT');
   console.log('\n✅ Migration complete.');
 }
 

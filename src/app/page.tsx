@@ -1336,7 +1336,7 @@ export default function LandingV2() {
   const { isSignedIn, user } = useUser();
   // Where the new project goes. The picker shows only when the user can
   // create in two or more workspaces; otherwise it's always their Default.
-  const { workspaces } = useWorkspaces(Boolean(isSignedIn));
+  const { workspaces, failed: workspacesFailed } = useWorkspaces(Boolean(isSignedIn));
   const creatableWorkspaces = useMemo(() => (workspaces ?? []).filter((w) => w.canCreate), [workspaces]);
   const [workspaceId, setWorkspaceId] = useState<string>(DEFAULT_WORKSPACE_ID);
   useEffect(() => {
@@ -1839,7 +1839,8 @@ export default function LandingV2() {
     }
     // A creation restored after sign-in that targets a workspace waits for the
     // workspace list, so it's judged by that workspace's rules.
-    if (isSignedIn && pendingParams?.get('workspaceId') && workspaces === null) return;
+    // (If the list can't load, carry on: the server checks the workspace.)
+    if (isSignedIn && pendingParams?.get('workspaceId') && workspaces === null && !workspacesFailed) return;
     if (isSignedIn && pendingParams) {
       setShowAuthDialog(false);
       const cloudForAll = process.env.NEXT_PUBLIC_ALLOW_CLOUD_CONVEX_FOR_ALL === 'true';
@@ -1851,7 +1852,7 @@ export default function LandingV2() {
         && !hasConvexOAuth;
       setProjectStep(needsConvex ? 'convex' : 'name');
     }
-  }, [isSignedIn, pendingParams, userTier, convexBackendType, hasConvexOAuth, ownerCapabilities, workspaces]);
+  }, [isSignedIn, pendingParams, userTier, convexBackendType, hasConvexOAuth, ownerCapabilities, workspaces, workspacesFailed]);
 
   const orgJsonLd = {
     '@context': 'https://schema.org',

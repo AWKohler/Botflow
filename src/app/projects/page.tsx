@@ -83,6 +83,9 @@ export default function ProjectsPage() {
   const [managing, setManaging] = useState<WorkspaceSummary | null>(null);
   const [creatingWorkspace, setCreatingWorkspace] = useState(false);
   const [movingId, setMovingId] = useState<string | null>(null);
+  // Bumped to fetch the project list again (e.g. after a workspace change
+  // that may have moved projects).
+  const [projectsVersion, setProjectsVersion] = useState(0);
 
   // Remembered or linked (?workspace=) selection, applied once the list is
   // first known (later reloads must not undo a tab the user picked).
@@ -223,7 +226,7 @@ export default function ProjectsPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [projectsVersion]);
 
   const handleDeleteProject = async (projectId: string) => {
     if (!window.confirm('Are you sure you want to delete this project? This action cannot be undone.')) {
@@ -616,7 +619,10 @@ export default function ProjectsPage() {
           workspace={managing}
           open
           onClose={() => setManaging(null)}
-          onChanged={() => void reloadWorkspaces()}
+          onChanged={() => {
+            void reloadWorkspaces();
+            setProjectsVersion((v) => v + 1);
+          }}
           onGone={(how) => {
             setManaging(null);
             selectWorkspace(DEFAULT_WORKSPACE_ID);

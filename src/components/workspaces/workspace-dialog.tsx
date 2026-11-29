@@ -184,7 +184,10 @@ export function WorkspaceDialog({
     try {
       const res = await fetch(`/api/workspaces/${workspace.id}`, { method: "DELETE" });
       if (!res.ok) {
-        toast({ title: "Couldn't delete", description: "Something went wrong." });
+        const data = (await res.json().catch(() => ({}))) as { error?: string };
+        toast({ title: "Couldn't delete", description: data.error ?? "Something went wrong." });
+        // Some of its projects may already have moved to Default.
+        onChanged();
         return;
       }
       const data = (await res.json()) as { movedToDefault?: number };

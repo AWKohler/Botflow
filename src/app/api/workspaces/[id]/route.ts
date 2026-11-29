@@ -15,7 +15,7 @@ import {
   SWITCHES_OFF,
   getWorkspaceAccess,
   normalizeWorkspaceName,
-  workspaceProjectIds,
+  isWorkspaceReferenceError,
   workspaceSwitchColumnsFromRow,
 } from '@/lib/workspaces';
 
@@ -64,7 +64,7 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
   const access = await getWorkspaceAccess(id, userId);
   if (!access || access.role !== 'owner') return NextResponse.json({ error: 'Not found' }, { status: 404 });
 
-  const moved = (await workspaceProjectIds(id)).length;
+  let moved = 0;
   const db = getDb();
   // Move its projects back to Default without the workspace's permissions,
   // then delete it. The FK is RESTRICT, so if a project was created in or
@@ -72,12 +72,17 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
   // refused and we go round again: a project only ever reaches Default
   // through a write that also turns its switches off.
   for (let attempt = 0; attempt < 3; attempt++) {
-    await db.update(projects).set({ workspaceId: null, ...SWITCHES_OFF, updatedAt: new Date() }).where(eq(projects.workspaceId, id));
+    const out = await db
+      .update(projects)
+      .set({ workspaceId: null, ...SWITCHES_OFF, updatedAt: new Date() })
+      .where(eq(projects.workspaceId, id))
+      .returning({ deletedAt: projects.deletedAt });
+    moved += out.filter((p) => p.deletedAt == null).length;
     try {
       await db.delete(workspaces).where(eq(workspaces.id, id));
       return NextResponse.json({ ok: true, movedToDefault: moved });
     } catch (err) {
-      if (!isForeignKeyViolation(err)) throw err;
+      if (!isWorkspaceReferenceError(err)) throw err;
     }
   }
   return NextResponse.json(
@@ -86,9 +91,3 @@ export async function DELETE(_req: NextRequest, { params }: { params: Promise<{ 
   );
 }
 
-function isForeignKeyViolation(err: unknown): boolean {
-  const e = err as { code?: string; cause?: { code?: string }; message?: string } | null;
-  // 23001 restrict_violation (ON DELETE RESTRICT), 23503 foreign_key_violation.
-  const codes = new Set(['23001', '23503']);
-  return codes.has(e?.code ?? '') || codes.has(e?.cause?.code ?? '') || /foreign key|referenced from table/i.test(String(e?.message ?? ''));
-}

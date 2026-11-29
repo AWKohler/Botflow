@@ -13,6 +13,7 @@ import {
   memberWorkspaceIds,
   resolveCreationTarget,
   resyncWorkspaceSwitches,
+  isWorkspaceReferenceError,
 } from '@/lib/workspaces';
 import { getUserTierAndLimits, isBetaUser } from '@/lib/tier';
 import { countUserProjects, projectWithinOwnerLimit } from '@/lib/usage';
@@ -250,6 +251,10 @@ export async function POST(request: NextRequest) {
     }
     return NextResponse.json(newProject, { status: 201 });
   } catch (err) {
+    // The workspace was deleted between the check and the insert (its FK).
+    if (isWorkspaceReferenceError(err)) {
+      return NextResponse.json({ error: 'That workspace no longer exists.', code: 'workspace_not_found' }, { status: 409 });
+    }
     console.error(err);
     return NextResponse.json({ error: 'Failed to create project' }, { status: 500 });
   }
