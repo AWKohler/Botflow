@@ -9,7 +9,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth, identityClient } from "@/lib/auth/server";
 import { and, eq } from "drizzle-orm";
 import { getDb } from "@/db";
-import { projectMembers } from "@/db/schema";
+import { projectMembers, workspaceMembers } from "@/db/schema";
+import { liveWorkspaceMembers, loadWorkspace } from "@/lib/workspaces";
 import { requireProjectAccess } from "@/lib/project-access";
 import { SHARING_ENABLED } from "@/lib/feature-flags";
 import { getUserTier } from "@/lib/tier";
@@ -50,7 +51,10 @@ export async function GET(
     .select()
     .from(projectMembers)
     .where(eq(projectMembers.projectId, id));
-  const live = rows.filter((m) => m.status !== "revoked" && !inviteExpired(m));
+  const isOwner = access.role === "owner";
+  // Only the owner sees pending invites and email addresses: an editor may be
+  // anyone in the project's workspace, never invited to this project at all.
+  const live = rows.filter((m) => m.status !== "revoked" && !inviteExpired(m) && (isOwner || m.status === "active"));
 
   // Decorate active members with Clerk identity for the share sheet.
   const memberIds = live.map((m) => m.userId).filter((v): v is string => Boolean(v));
@@ -60,14 +64,28 @@ export async function GET(
     const { data } = await client.users.getUserList({ userId: memberIds, limit: 100 });
     for (const u of data) {
       identity.set(u.id, {
-        name: u.fullName ?? u.primaryEmailAddress?.emailAddress ?? "Member",
+        name: u.fullName ?? u.firstName ?? (isOwner ? u.primaryEmailAddress?.emailAddress : undefined) ?? "Member",
         imageUrl: u.imageUrl,
       });
     }
   }
 
+  // A project in a workspace: everyone in the workspace has access too, and
+  // the switches below are the workspace's (applied by requireProjectAccess).
+  const workspace = access.project.workspaceId ? await loadWorkspace(access.project.workspaceId) : null;
+  let workspaceInfo: { id: string; name: string; memberCount: number } | null = null;
+  if (workspace) {
+    const wsRows = await db.select().from(workspaceMembers).where(eq(workspaceMembers.workspaceId, workspace.id));
+    workspaceInfo = {
+      id: workspace.id,
+      name: workspace.name,
+      memberCount: liveWorkspaceMembers(wsRows).filter((m) => access.role === "owner" || m.status === "active").length,
+    };
+  }
+
   return NextResponse.json({
     role: access.role,
+    workspace: workspaceInfo,
     chatgptOffOnShare:
       access.role === "owner" &&
       access.project.sharedAt == null &&
@@ -79,11 +97,11 @@ export async function GET(
     members: live.map((m) => ({
       id: m.id,
       userId: m.userId,
-      email: m.invitedEmail,
+      email: isOwner ? m.invitedEmail : null,
       status: m.status,
       role: m.role,
       tokenCapPct: m.tokenCapPct,
-      name: (m.userId && identity.get(m.userId)?.name) || m.invitedEmail,
+      name: (m.userId && identity.get(m.userId)?.name) || (isOwner ? m.invitedEmail : "Member"),
       imageUrl: m.userId ? identity.get(m.userId)?.imageUrl : undefined,
     })),
   });
@@ -139,6 +157,12 @@ export async function POST(
     return NextResponse.json({ error: "An invite to that email is already pending." }, { status: 409 });
   }
 
+  const clerkUser = await findClerkUserByVerifiedEmail(email);
+  // One of the owner's own other addresses.
+  if (clerkUser?.userId === userId) {
+    return NextResponse.json({ error: "That's you. You already own this project." }, { status: 400 });
+  }
+
   // Before anyone else can get access: mark the project shared (sticky) and
   // make sure its sandbox holds no personal credential — stopping agents
   // that run on one. Fail closed: never share a sandbox we couldn't verify.
@@ -176,7 +200,6 @@ export async function POST(
     );
   }
 
-  const clerkUser = await findClerkUserByVerifiedEmail(email);
   const values = {
     userId: clerkUser?.userId ?? null,
     status: clerkUser ? ("active" as const) : ("pending" as const),

@@ -12,9 +12,10 @@
  * running one is on, the question a waiting one asked, why a failed one stopped.
  */
 import { NextResponse } from "next/server";
-import { and, desc, eq, gt, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import { getDb } from "@/db";
-import { chatQuestions, chatSessions, projectMembers, projects } from "@/db/schema";
+import { chatQuestions, chatSessions, projectMembers, projects, workspaces } from "@/db/schema";
+import { memberWorkspaceIds } from "@/lib/workspaces";
 import { auth } from "@/lib/auth/server";
 import { SHARING_ENABLED } from "@/lib/feature-flags";
 import { listThreadSummaries } from "@/lib/agent/threads";
@@ -42,11 +43,22 @@ export async function GET() {
         .select({ projectId: projectMembers.projectId })
         .from(projectMembers)
         .where(and(eq(projectMembers.userId, userId), eq(projectMembers.status, "active")));
-      if (memberships.length > 0) {
+      const workspaceIds = await memberWorkspaceIds(userId);
+      const conditions = [];
+      if (memberships.length > 0) conditions.push(inArray(projects.id, memberships.map((m) => m.projectId)));
+      if (workspaceIds.length > 0) {
+        conditions.push(
+          and(
+            inArray(projects.workspaceId, workspaceIds),
+            sql`${projects.userId} = (select ${workspaces.ownerId} from ${workspaces} where ${workspaces.id} = ${projects.workspaceId})`,
+          ),
+        );
+      }
+      if (conditions.length > 0) {
         shared = await db
           .select({ id: projects.id, name: projects.name, platform: projects.platform, model: projects.model })
           .from(projects)
-          .where(and(inArray(projects.id, memberships.map((m) => m.projectId)), isNull(projects.deletedAt)));
+          .where(and(or(...conditions), isNull(projects.deletedAt)));
       }
     }
 

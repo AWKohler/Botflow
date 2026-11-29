@@ -1035,7 +1035,7 @@ export async function POST(req: Request) {
         ok: false,
         status: "dismissed",
         content:
-          "The user explicitly cancelled the Stripe Connect modal — no account was linked. Do not retry automatically. Continue with the rest of the implementation and tell the user they can set up Stripe later from the workspace.",
+          "The user explicitly cancelled the Stripe Connect modal — no account was linked. Do not retry automatically. Continue with the rest of the implementation and tell the user they can set up Stripe later from the project editor.",
       });
     }
 

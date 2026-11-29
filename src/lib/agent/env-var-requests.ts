@@ -224,7 +224,7 @@ export function envVarOutcomeMessage(
         content:
           `User declined to set ${key} — the modal was dismissed and nothing was saved. ` +
           `Do not retry automatically. Continue without it and tell the user they can set it later ` +
-          `from the workspace Env panel.`,
+          `from the editor's Env panel.`,
       };
     case "timeout":
       return {

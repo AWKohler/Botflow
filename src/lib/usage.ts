@@ -37,6 +37,20 @@ export async function countUserProjects(userId: string): Promise<number> {
 }
 
 /**
+ * After inserting a project for `ownerId` (and once that insert has
+ * committed): is the owner still within `limit`? Count and insert are
+ * separate statements, so parallel creates can all pass the count taken
+ * before them; each then re-counts every committed live project and, if
+ * over, deletes itself. Of any set of creates that together overshoot, the
+ * one whose re-count runs last sees all of them, so they can't all stay.
+ * (Under a burst, two can both see an overshoot and both give up: the user
+ * just tries again.)
+ */
+export async function projectWithinOwnerLimit(ownerId: string, limit: number): Promise<boolean> {
+  return (await countUserProjects(ownerId)) <= limit;
+}
+
+/**
  * Count active platform-managed Convex projects for a user.
  *
  * Only counts PLATFORM-provisioned backends (backendType = 'platform' with a

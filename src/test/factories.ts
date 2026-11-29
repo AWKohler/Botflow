@@ -1,5 +1,5 @@
 import { and, eq, isNull } from 'drizzle-orm';
-import { projectMembers, projects } from '@/db/schema';
+import { projectMembers, projects, workspaceMembers, workspaces } from '@/db/schema';
 import { currentTestDb } from './db';
 
 type NewProject = typeof projects.$inferInsert;
@@ -24,6 +24,44 @@ export async function addMember(projectId: string, userId: string, overrides: Pa
     .insert(projectMembers)
     .values({
       projectId,
+      userId,
+      invitedEmail: `${userId}@example.test`,
+      invitedBy: 'owner',
+      status: 'active',
+      acceptedAt: new Date(),
+      ...overrides,
+    })
+    .returning();
+  return row;
+}
+
+export async function createWorkspace(overrides: Partial<typeof workspaces.$inferInsert> & { ownerId: string }) {
+  const [row] = await currentTestDb()
+    .insert(workspaces)
+    .values({ name: 'Team', ...overrides })
+    .returning();
+  return row;
+}
+
+/** Adds a workspace member row. Like a real invite, it marks the workspace
+ *  and its projects shared first. */
+export async function addWorkspaceMember(
+  workspaceId: string,
+  userId: string,
+  overrides: Partial<typeof workspaceMembers.$inferInsert> = {},
+) {
+  await currentTestDb()
+    .update(workspaces)
+    .set({ sharedAt: new Date() })
+    .where(and(eq(workspaces.id, workspaceId), isNull(workspaces.sharedAt)));
+  await currentTestDb()
+    .update(projects)
+    .set({ sharedAt: new Date() })
+    .where(and(eq(projects.workspaceId, workspaceId), isNull(projects.sharedAt)));
+  const [row] = await currentTestDb()
+    .insert(workspaceMembers)
+    .values({
+      workspaceId,
       userId,
       invitedEmail: `${userId}@example.test`,
       invitedBy: 'owner',

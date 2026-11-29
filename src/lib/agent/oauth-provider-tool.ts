@@ -473,7 +473,7 @@ export function createSetupOAuthProviderTool(
             error:
               `User declined to set up ${name} sign-in. The modal was dismissed and no credentials were saved. ` +
               "Do not retry automatically. Continue with the rest of the implementation and tell the user " +
-              "they can add it later from the workspace.",
+              "they can add it later from the project editor.",
           };
         }
         // status === 'pending' — keep polling
@@ -515,7 +515,7 @@ export function createSetupOAuthProviderTool(
           error:
             `User declined to set up ${name} sign-in. The modal was dismissed and no credentials were saved. ` +
             "Do not retry automatically. Continue with the rest of the implementation and tell the user " +
-            "they can add it later from the workspace.",
+            "they can add it later from the project editor.",
         };
       }
       return {
@@ -523,7 +523,7 @@ export function createSetupOAuthProviderTool(
         status: "still-pending",
         context:
           `The user hasn't finished entering the ${getOAuthProvider(provider)?.displayName ?? provider} OAuth credentials yet — ` +
-          "the modal is STILL OPEN in their workspace; nothing was dismissed or declined, and this is normal " +
+          "the modal is STILL OPEN in their editor; nothing was dismissed or declined, and this is normal " +
           "(provider console setup takes minutes). Stop waiting: continue unrelated work or end your turn. " +
           "You'll receive a system note when they save; then call setupOAuthProvider again — once credentials are " +
           "saved it returns the registration snippet instantly. Until then do NOT edit convex/auth.ts, add or expose " +

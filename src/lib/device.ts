@@ -44,7 +44,7 @@ export function checkDeviceSupport(): DeviceSupport {
     if (!isTablet) {
       return {
         supported: false,
-        reason: 'Botflow requires a larger screen to provide the full workspace experience. Please use a desktop browser or tablet.',
+        reason: 'Botflow requires a larger screen to provide the full editor experience. Please use a desktop browser or tablet.',
       };
     }
     // Android tablet — allow but with caveats
