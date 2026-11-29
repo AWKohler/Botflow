@@ -411,7 +411,12 @@ export function SettingsModal({ open, onClose, defaultTab = 'usage', workspaceCo
 
   const disconnectCodexOAuth = async () => {
     try {
-      await fetch('/api/oauth/codex/disconnect', { method: 'POST' });
+      const res = await fetch('/api/oauth/codex/disconnect', { method: 'POST' });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null) as { error?: string } | null;
+        toast({ title: 'Not disconnected', description: data?.error || 'Failed to disconnect. Try again.' });
+        return;
+      }
       setHasCodexOAuth(false);
       setCodexOAuthStep('idle');
       toast({ title: 'Disconnected', description: 'Your ChatGPT subscription is no longer connected.' });

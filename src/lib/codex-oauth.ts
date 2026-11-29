@@ -294,17 +294,37 @@ async function withRefreshLock<T>(
   const key = `codex-refresh-lock:${userId}`;
   const token = randomUUID();
   const deadline = Date.now() + waitMs;
+  const ttlMs = REFRESH_LOCK_TTL_SECONDS * 1000;
+  // Until when the lock is surely ours (from just before it was taken or
+  // last renewed), less a margin for the write that follows a check.
+  let leaseUntil = 0;
   for (;;) {
+    const asked = Date.now();
     const got = await redis.set(key, token, { nx: true, ex: REFRESH_LOCK_TTL_SECONDS }).catch(() => null);
-    if (got === "OK") break;
+    if (got === "OK") { leaseUntil = asked + ttlMs - 5_000; break; }
     if (Date.now() >= deadline) return LOCK_TIMEOUT;
     await new Promise((r) => setTimeout(r, 250));
   }
-  /** Still ours? Renews it if so (a slow refresh outlives the first TTL). */
+  /**
+   * Still ours? Renews it for another TTL if so.
+   * It is ours if the renewal finds a key and that key is ours (renewing
+   * first, the key can't expire before the check). An answer that says
+   * otherwise counts as lost. A Redis error counts as lost only past the
+   * lease: within it nobody else can hold the lock, and dropping a
+   * just-rotated pair on a Redis blip would cost the user their sign-in.
+   */
   const stillLocked = async () => {
-    const held = await redis.get<string>(key).catch(() => null);
+    const asked = Date.now();
+    const withinLease = asked < leaseUntil;
+    let held: string | null;
+    try {
+      if ((await redis.expire(key, REFRESH_LOCK_TTL_SECONDS)) !== 1) return false;
+      held = await redis.get<string>(key);
+    } catch {
+      return withinLease;
+    }
     if (held !== token) return false;
-    await redis.expire(key, REFRESH_LOCK_TTL_SECONDS).catch(() => {});
+    leaseUntil = asked + ttlMs - 5_000;
     return true;
   };
   try {
@@ -328,15 +348,22 @@ export class CodexSignInBusyError extends Error {
  * can land in between and write the old sign-in back. Waits past the lock's
  * lifetime (a refresh renews it only while it is still working); throws
  * CodexSignInBusyError rather than ever writing unlocked. `fn` calls
- * `changing()` right before it writes: that bumps the sign-in generation, a
- * second line of defence against a refresh that outlived its lock. It should
- * also clear the unsaved rotation (clearRescuedCodexCredentials).
+ * `changing()` right before it writes: it renews the lock (throwing
+ * CodexSignInBusyError if it was lost meanwhile, so nothing is written) and
+ * bumps the sign-in generation, a second line of defence against a refresh
+ * that outlived its lock. `fn` should also clear the unsaved rotation
+ * (clearRescuedCodexCredentials).
  */
 export async function withCodexSignInLock<T>(userId: string, fn: (changing: () => Promise<void>) => Promise<T>): Promise<T> {
-  const changing = async () => {
-    await redis.incr(generationKey(userId)).catch(() => {});
-  };
-  const result = await withRefreshLock(userId, () => fn(changing), (REFRESH_LOCK_TTL_SECONDS + 10) * 1000);
+  const result = await withRefreshLock(
+    userId,
+    (stillLocked) =>
+      fn(async () => {
+        if (!(await stillLocked())) throw new CodexSignInBusyError();
+        await redis.incr(generationKey(userId)).catch(() => {});
+      }),
+    (REFRESH_LOCK_TTL_SECONDS + 10) * 1000,
+  );
   if (result === LOCK_TIMEOUT) throw new CodexSignInBusyError();
   return result;
 }

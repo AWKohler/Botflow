@@ -285,6 +285,50 @@ describe("sign-in changes and refreshes take turns", () => {
     expect(await getFreshCodexCredentials(EXPIRED, "u-slow")).toBeNull();
   });
 
+  test("a sign-in change that lost its lock writes nothing", async () => {
+    const { redis } = await import("@/lib/redis");
+    const { CodexSignInBusyError, withCodexSignInLock } = await import("./codex-oauth");
+    await createUser({ id: "u-late" });
+    await setUserCredentials("u-late", EXPIRED);
+    const attempt = withCodexSignInLock("u-late", async (changing) => {
+      // The redemption outlived the lock and a disconnect took it.
+      await redis.set("codex-refresh-lock:u-late", "someone-else");
+      await changing();
+      await setUserCredentials("u-late", { codexOAuthAccessToken: "new" });
+    });
+    await expect(attempt).rejects.toBeInstanceOf(CodexSignInBusyError);
+    expect((await getUserCredentials("u-late")).codexOAuthAccessToken).toBe("a1");
+    await redis.del("codex-refresh-lock:u-late");
+  });
+
+  test("a refresh whose lock expired (renewal finds no key) saves nothing", async () => {
+    const { redis } = await import("@/lib/redis");
+    await createUser({ id: "u-exp" });
+    await setUserCredentials("u-exp", EXPIRED);
+    server.use(
+      http.post(TOKEN_URL, async () => {
+        await redis.del("codex-refresh-lock:u-exp");
+        return HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 864000 });
+      }),
+    );
+    expect((await getFreshCodexCredentials(EXPIRED, "u-exp"))?.accessToken).toBe("a2");
+    expect((await getUserCredentials("u-exp")).codexOAuthAccessToken).toBe("a1");
+  });
+
+  test("a Redis error while checking the lock, within its lease, doesn't drop the refreshed pair", async () => {
+    const { redis } = await import("@/lib/redis");
+    await createUser({ id: "u-blip" });
+    await setUserCredentials("u-blip", EXPIRED);
+    server.use(http.post(TOKEN_URL, () => HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 864000 })));
+    const expire = vi.spyOn(redis, "expire").mockRejectedValue(new Error("redis down"));
+    try {
+      expect((await getFreshCodexCredentials(EXPIRED, "u-blip"))?.accessToken).toBe("a2");
+    } finally {
+      expire.mockRestore();
+    }
+    expect((await getUserCredentials("u-blip")).codexOAuthAccessToken).toBe("a2");
+  });
+
   test("a refresh that lost its lock saves nothing, and keeps the pair for the next request", async () => {
     const { redis } = await import("@/lib/redis");
     await createUser({ id: "u-lost" });
