@@ -430,6 +430,66 @@ describe("sign-in changes and refreshes take turns", () => {
     await redis.del("codex-refresh-lock:u-slowread");
   });
 
+  test("a request that outlived its lock leaves another refresh's unsaved copy alone", async () => {
+    const { redis } = await import("@/lib/redis");
+    await createUser({ id: "u-keep" });
+    await setUserCredentials("u-keep", EXPIRED);
+    // A stale copy matching the store (an earlier cleanup failed).
+    await redis.set("codex-rotated:u-keep", JSON.stringify({ accessToken: "a1", refreshToken: "r1", expiresAt: EXPIRED.codexOAuthExpiresAt }));
+    const newer = JSON.stringify({ accessToken: "b2", refreshToken: "rb2", expiresAt: NOW + 10 * HOUR });
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+    const realGet = redis.get.bind(redis);
+    const get = vi.spyOn(redis, "get").mockImplementation(async (k: string) => {
+      const v = await realGet(k);
+      if (k === "codex-rotated:u-keep" && offset === 0) {
+        // Our read stalls past the lease; meanwhile another request takes the
+        // lock, rotates, fails to save, and keeps its new pair.
+        offset += 60_000;
+        await redis.set("codex-refresh-lock:u-keep", "someone-else");
+        await redis.set("codex-rotated:u-keep", newer);
+      }
+      return v;
+    });
+    try {
+      await getFreshCodexCredentials(EXPIRED, "u-keep");
+    } finally {
+      get.mockRestore();
+      now.mockRestore();
+    }
+    expect(await redis.get("codex-rotated:u-keep")).toMatchObject({ accessToken: "b2" });
+    await redis.del("codex-refresh-lock:u-keep", "codex-rotated:u-keep");
+  });
+
+  test("a kept pair isn't saved by a request that outlived its lock; the copy stays", async () => {
+    const { redis } = await import("@/lib/redis");
+    await createUser({ id: "u-keep2" });
+    await setUserCredentials("u-keep2", EXPIRED);
+    await redis.set("codex-rotated:u-keep2", JSON.stringify({ accessToken: "b2", refreshToken: "rb2", expiresAt: NOW + 10 * HOUR }));
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+    const realGet = redis.get.bind(redis);
+    const get = vi.spyOn(redis, "get").mockImplementation(async (k: string) => {
+      const v = await realGet(k);
+      if (k === "codex-rotated:u-keep2" && offset === 0) {
+        offset += 60_000;
+        await redis.set("codex-refresh-lock:u-keep2", "someone-else");
+      }
+      return v;
+    });
+    try {
+      expect((await getFreshCodexCredentials(EXPIRED, "u-keep2"))?.accessToken).toBe("b2");
+    } finally {
+      get.mockRestore();
+      now.mockRestore();
+    }
+    expect((await getUserCredentials("u-keep2")).codexOAuthAccessToken).toBe("a1");
+    expect(await redis.get("codex-rotated:u-keep2")).toMatchObject({ accessToken: "b2" });
+    await redis.del("codex-refresh-lock:u-keep2", "codex-rotated:u-keep2");
+  });
+
   test("a refresh that lost its lock saves nothing, and keeps the pair for the next request", async () => {
     const { redis } = await import("@/lib/redis");
     await createUser({ id: "u-lost" });

@@ -107,7 +107,7 @@ async function refreshCodexOAuthToken(
   for (let attempt = 0; attempt < 3 && !saved; attempt++) {
     // Never save over a sign-in or a disconnect that happened meanwhile.
     if (await signInChanged(userId, generation)) {
-      await redis.del(rescueKey(userId)).catch(() => {});
+      await dropRescuedLocked(userId, stillLocked);
       return { kind: "superseded" };
     }
     // Save only while still holding the lock (sign-in and disconnect need it):
@@ -125,7 +125,7 @@ async function refreshCodexOAuthToken(
       if (attempt < 2) await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
     }
   }
-  if (saved) await redis.del(rescueKey(userId)).catch(() => {});
+  if (saved) await dropRescuedLocked(userId, stillLocked);
   return { kind: "refreshed", creds: fresh };
 }
 
@@ -168,6 +168,12 @@ async function signInChanged(userId: string, noted: string | null | typeof UNKNO
  *  Kept as long as its refresh token can be used (until saved, or the user
  *  disconnects or signs in again). */
 const rescueKey = (userId: string) => `codex-rotated:${userId}`;
+
+/** Drop the unsaved copy, only while surely holding the lock (otherwise it
+ *  may already be another refresh's only copy of a newer pair). */
+async function dropRescuedLocked(userId: string, stillLocked: () => Promise<boolean>): Promise<void> {
+  if (await stillLocked()) await redis.del(rescueKey(userId)).catch(() => {});
+}
 
 async function keepRescued(userId: string, fresh: FreshCodexCreds): Promise<void> {
   const day = 24 * 60 * 60;
@@ -235,7 +241,7 @@ export async function getFreshCodexCredentials(
     }
     if (!stored.codexOAuthAccessToken) {
       // Disconnected: an unsaved rotation of that sign-in goes too.
-      await redis.del(rescueKey(userId)).catch(() => {});
+      await dropRescuedLocked(userId, stillLocked);
       return null;
     }
     const storedSet: FreshCodexCreds = {
@@ -256,13 +262,13 @@ export async function getFreshCodexCredentials(
           codexOAuthRefreshToken: rescuedNow.refreshToken,
           codexOAuthExpiresAt: rescuedNow.expiresAt,
         });
-        await redis.del(rescueKey(userId)).catch(() => {});
+        await dropRescuedLocked(userId, stillLocked);
       } catch {
         // Still unsaved: the copy stays.
       }
     } else if (rescuedNow) {
       // The store has caught up (or moved past it).
-      await redis.del(rescueKey(userId)).catch(() => {});
+      await dropRescuedLocked(userId, stillLocked);
     }
     if (!codexNeedsRefresh(latest.expiresAt)) return latest;
     if (!latest.refreshToken) return null;
