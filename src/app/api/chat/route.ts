@@ -8,6 +8,7 @@ import { auth } from '@/lib/auth/server';
 import { ensureThreadSegment, resolveThread, threadModel } from '@/lib/agent/threads';
 import { clearClaudeCodeSessionId } from '@/lib/agent/claude-code/session-store';
 import { clearOpenCodeSessionId } from '@/lib/agent/opencode/session-store';
+import { clearUndoRecord, notRolledBack } from '@/lib/agent/checkpoints/undo-store';
 
 // Chat endpoints are IO-bound and may stream/persist large payloads; extend limits
 export const maxDuration = 300;
@@ -37,9 +38,11 @@ export async function GET(req: NextRequest) {
     if (!thread) return NextResponse.json({ error: 'Thread not found' }, { status: 404 });
     const currentSegmentId = await ensureThreadSegment(thread);
 
+    // Messages hidden by a rewind stay stored (so it can be redone) but are
+    // not part of the chat.
     const whereClause = includeAllSegments
-      ? eq(chatMessages.sessionId, thread.id)
-      : and(eq(chatMessages.sessionId, thread.id), eq(chatMessages.segmentId, currentSegmentId));
+      ? and(eq(chatMessages.sessionId, thread.id), notRolledBack)
+      : and(eq(chatMessages.sessionId, thread.id), eq(chatMessages.segmentId, currentSegmentId), notRolledBack);
 
     const rows = await db
       .select()
@@ -158,6 +161,7 @@ export async function DELETE(req: NextRequest) {
     await Promise.all([
       clearClaudeCodeSessionId(thread.id).catch(() => {}),
       clearOpenCodeSessionId(thread.id).catch(() => {}),
+      clearUndoRecord(thread.id).catch(() => {}),
     ]);
     return NextResponse.json({ ok: true, threadId: thread.id, currentSegmentId: newSegmentId });
   } catch (err) {

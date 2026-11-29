@@ -12,7 +12,8 @@
  *
  *   - pidfile: the bridge writes its own pid to its thread's pidfile on startup.
  *   - kill: TERM the bridge (it handles SIGTERM by interrupting the Claude
- *     Code subprocess), wait up to ~3s, then KILL. Children are pkill'd so a
+ *     Code subprocess), wait up to ~6s, then KILL (a stopped bridge takes a
+ *     last workspace snapshot and reports the turn's end before it exits). Children are pkill'd so a
  *     lingering `claude` CLI can't keep editing files after its turn died.
  *   - tail: stream the turn's NDJSON event file from the beginning, following
  *     while the bridge is alive (GNU `tail --pid` exits when it dies). Falls
@@ -48,6 +49,11 @@ export function threadPidFile(threadId: string): string {
 /** OpenCode abort sentinel for the thread's bridge. */
 export function threadAbortFile(threadId: string): string {
   return `${threadRunDir(threadId)}/abort`;
+}
+
+/** Where the server drops messages sent into the thread's running turn. */
+export function threadSteerDir(threadId: string): string {
+  return `${threadRunDir(threadId)}/steer`;
 }
 
 /** NDJSON event tee file for a turn. */
@@ -91,7 +97,7 @@ function killPidfileLines(pidFile: string): string[] {
     `    pkill -TERM -P "$PID" 2>/dev/null || true`,
     `    kill -TERM "$PID" 2>/dev/null || true`,
     `    i=0`,
-    `    while [ $i -lt 30 ] && kill -0 "$PID" 2>/dev/null; do sleep 0.1; i=$((i+1)); done`,
+    `    while [ $i -lt 60 ] && kill -0 "$PID" 2>/dev/null; do sleep 0.1; i=$((i+1)); done`,
     `    if kill -0 "$PID" 2>/dev/null; then`,
     `      pkill -KILL -P "$PID" 2>/dev/null || true`,
     `      kill -KILL "$PID" 2>/dev/null || true`,

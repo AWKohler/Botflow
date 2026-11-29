@@ -11,17 +11,28 @@
  *
  * OpenCode specifics (event shapes verified against 1.17.13 — see
  * docs/features/opencode-agent.md):
- *  - Text/reasoning stream via `message.part.updated` carrying the part's
- *    ACCUMULATED text (+ an optional `delta`). We prefix-diff against what
- *    we've already emitted so either delivery shape produces clean deltas.
+ *  - Text/reasoning stream two ways: `message.part.updated` carrying the
+ *    part's ACCUMULATED text, and (newer servers) `message.part.delta`
+ *    carrying only the new characters. We prefix-diff against what we've
+ *    already emitted so either shape, or both, produces clean deltas.
  *  - The user's own prompt echoes back as a text part too — parts are
  *    filtered by their parent message's role (tracked from `message.updated`).
  *  - Tool parts carry { callID, tool, state.status: pending|running|
  *    completed|error }. MCP platform tools arrive as `botflow_<name>` and are
  *    stripped back to the short names the UI already renders for the CC path.
  */
-import type { UIMessageChunk, UIMessageStreamWriter } from "ai";
-import type { TranslatorOptions } from "../claude-code/translator";
+import type { UIMessageStreamWriter } from "ai";
+import {
+  failureFromOpenCodeError,
+  retryFromOpenCodeStatus,
+  type OpenCodeErrorInfo,
+} from "../failures";
+import {
+  TurnEmitter,
+  type SharedBridgeEvent,
+  type TranslatorEndOptions,
+  type TranslatorOptions,
+} from "../translator-core";
 
 /* ----------------------------- bridge events ----------------------------- */
 
@@ -33,6 +44,7 @@ export interface OpenCodeUsageBreakdown {
 }
 
 export type OpenCodeBridgeEvent =
+  | SharedBridgeEvent
   | { type: "ready" }
   | { type: "session_started"; sessionId: string }
   | { type: "oc_event"; event: OpenCodeEvent }
@@ -45,7 +57,8 @@ export type OpenCodeBridgeEvent =
     }
   | { type: "compact_boundary"; trigger: "manual" | "auto"; preTokens: number }
   | { type: "end_turn"; aborted?: boolean }
-  | { type: "error"; error: string };
+  /** `info` carries the session error's structured fields when there are any. */
+  | { type: "error"; error: string; info?: OpenCodeErrorInfo };
 
 /** Best-effort shapes for the opencode events we read. We model only the
  *  fields we touch (same approach as the CC translator's SDKMessage). */
@@ -54,8 +67,12 @@ interface OpenCodeEvent {
   properties?: {
     part?: OpenCodePart;
     delta?: string;
+    // message.part.delta:
+    partID?: string;
+    messageID?: string;
+    field?: string;
     info?: { id?: string; role?: string; sessionID?: string };
-    status?: { type?: string; message?: string; attempt?: number };
+    status?: { type?: string; message?: string; attempt?: number; next?: number };
     [k: string]: unknown;
   };
 }
@@ -74,6 +91,8 @@ interface OpenCodePart {
     input?: unknown;
     output?: string;
     error?: string;
+    /** Tool-specific details: a shell's exit code and live output, an edit's diff. */
+    metadata?: Record<string, unknown>;
   };
 }
 
@@ -92,150 +111,92 @@ export function normalizeOpenCodeToolName(name: string): string {
   return name;
 }
 
-/* --------------------------- translator state --------------------------- */
+/* ------------------------------- translator ------------------------------ */
 
 interface StreamedTextState {
+  kind: "text" | "reasoning";
   /** Text we've already emitted for this part id. */
   emitted: string;
   closed: boolean;
 }
 
-interface State {
-  writer: UIMessageStreamWriter;
-  started: boolean;
-  finished: boolean;
-  /** message id → role, from message.updated — parts carry no role. */
-  messageRoleById: Map<string, string>;
-  textParts: Map<string, StreamedTextState>;
-  reasoningParts: Map<string, StreamedTextState>;
-  /** tool callID → how far the lifecycle has been emitted. */
-  toolPhase: Map<string, "input-start" | "input-available" | "closed">;
-}
-
 export function createOpenCodeTranslator(writer: UIMessageStreamWriter, options: TranslatorOptions = {}): {
   push: (event: OpenCodeBridgeEvent) => void;
-  end: () => void;
+  end: (opts?: TranslatorEndOptions) => void;
 } {
-  const state: State = {
-    writer,
-    started: false,
-    finished: false,
-    messageRoleById: new Map(),
-    textParts: new Map(),
-    reasoningParts: new Map(),
-    toolPhase: new Map(),
-  };
+  const out = new TurnEmitter(writer, options);
+  /** message id → role, from message.updated — parts carry no role. */
+  const messageRoleById = new Map<string, string>();
+  const textParts = new Map<string, StreamedTextState>();
 
-  function emit(chunk: UIMessageChunk) {
-    state.writer.write(chunk);
+  function openTextPart(id: string, kind: "text" | "reasoning"): StreamedTextState {
+    let entry = textParts.get(id);
+    if (!entry) {
+      entry = { kind, emitted: "", closed: false };
+      textParts.set(id, entry);
+      out.textStart(id, kind);
+    }
+    return entry;
   }
 
-  function ensureStarted() {
-    if (state.started) return;
-    state.started = true;
-    emit(options.messageId ? { type: "start", messageId: options.messageId } : { type: "start" });
-    emit({ type: "start-step" });
-  }
-
-  function emitFinish(reason: "stop" | "error") {
-    if (state.finished) return;
-    state.finished = true;
-    emit({ type: "finish-step" });
-    emit({ type: "finish", finishReason: reason });
-  }
-
-  /** Emit the accumulated-vs-emitted diff for a text-ish part. Handles both
-   *  delivery shapes: full accumulated text on the part, or an explicit
-   *  delta on the event (already folded into part.text by opencode, so the
-   *  prefix diff alone is correct — the delta parameter is only a fallback
-   *  for a hypothetical part.text-less delivery). */
-  function streamTextLike(
-    map: Map<string, StreamedTextState>,
-    part: OpenCodePart,
-    delta: string | undefined,
-    kind: "text" | "reasoning",
-  ) {
+  /** A text or reasoning part with its ACCUMULATED text: emit what's new.
+   *  `delta` covers a part delivered with only its new characters. */
+  function streamTextPart(part: OpenCodePart, kind: "text" | "reasoning", delta?: string) {
     const id = part.id;
     if (!id) return;
-    let entry = map.get(id);
-    if (!entry) {
-      entry = { emitted: "", closed: false };
-      map.set(id, entry);
-      emit(
-        kind === "text"
-          ? { type: "text-start", id }
-          : { type: "reasoning-start", id },
-      );
-    }
+    const entry = openTextPart(id, kind);
     if (entry.closed) return;
 
     const full = typeof part.text === "string" ? part.text : undefined;
-    let toEmit = "";
-    if (full !== undefined) {
-      if (full.startsWith(entry.emitted)) {
-        toEmit = full.slice(entry.emitted.length);
-      } else {
-        // The part text diverged from what we emitted (revert/rewrite) —
-        // emit the whole new text; the UI part id keeps it in one block.
-        toEmit = full;
-      }
+    // A snapshot older than the deltas already sent has nothing new.
+    if (full !== undefined && full !== entry.emitted && !entry.emitted.startsWith(full)) {
+      // A part whose text diverged from what we emitted (revert/rewrite)
+      // is sent whole; the UI part id keeps it in one block.
+      const toEmit = full.startsWith(entry.emitted) ? full.slice(entry.emitted.length) : full;
       entry.emitted = full;
-    } else if (delta) {
-      toEmit = delta;
+      out.textDelta(id, toEmit);
+    } else if (full === undefined && delta) {
       entry.emitted += delta;
-    }
-    if (toEmit) {
-      emit(
-        kind === "text"
-          ? { type: "text-delta", id, delta: toEmit }
-          : { type: "reasoning-delta", id, delta: toEmit },
-      );
+      out.textDelta(id, delta);
     }
     if (part.time?.end) {
       entry.closed = true;
-      emit(kind === "text" ? { type: "text-end", id } : { type: "reasoning-end", id });
+      out.textEnd(id);
     }
+  }
+
+  /** `message.part.delta`: only the new characters of a text-like part. */
+  function streamTextDelta(partId: string, delta: string) {
+    const entry = textParts.get(partId);
+    // The part's own `message.part.updated` always comes first and tells us
+    // whether it is assistant text; a delta for an unknown part is not ours.
+    if (!entry || entry.closed || !delta) return;
+    entry.emitted += delta;
+    out.textDelta(partId, delta);
   }
 
   function handleToolPart(part: OpenCodePart) {
     const toolCallId = part.callID;
     const status = part.state?.status;
     if (!toolCallId || !status) return;
-    const toolName = normalizeOpenCodeToolName(part.tool ?? "tool");
-    const phase = state.toolPhase.get(toolCallId);
-    if (phase === "closed") return;
+    const nativeName = part.tool ?? "tool";
+    const toolName = normalizeOpenCodeToolName(nativeName);
 
-    if (!phase) {
-      emit({ type: "tool-input-start", toolCallId, toolName });
-      state.toolPhase.set(toolCallId, "input-start");
-    }
+    out.toolStarted(toolCallId, toolName);
     if (status === "pending") return;
+    out.toolInput(toolCallId, toolName, part.state?.input ?? {}, nativeName);
 
-    if (state.toolPhase.get(toolCallId) === "input-start") {
-      emit({
-        type: "tool-input-available",
-        toolCallId,
-        toolName,
-        input: part.state?.input ?? {},
-      });
-      state.toolPhase.set(toolCallId, "input-available");
+    const metadata = part.state?.metadata;
+    if (status === "running") {
+      // A running shell reports its output so far.
+      const live = metadata?.output;
+      if (typeof live === "string") out.toolProgress(toolCallId, live);
+      return;
     }
-    if (status === "running") return;
-
     if (status === "completed") {
-      emit({
-        type: "tool-output-available",
-        toolCallId,
-        output: part.state?.output ?? "",
-      });
-      state.toolPhase.set(toolCallId, "closed");
+      out.toolResult(toolCallId, { output: part.state?.output ?? "", native: metadata });
     } else if (status === "error") {
-      emit({
-        type: "tool-output-error",
-        toolCallId,
-        errorText: part.state?.error ?? "Tool failed",
-      });
-      state.toolPhase.set(toolCallId, "closed");
+      out.toolResult(toolCallId, { error: part.state?.error ?? "Tool failed", native: metadata });
     }
   }
 
@@ -246,7 +207,7 @@ export function createOpenCodeTranslator(writer: UIMessageStreamWriter, options:
     if (t === "message.updated") {
       const info = p.info;
       if (info?.id && typeof info.role === "string") {
-        state.messageRoleById.set(info.id, info.role);
+        messageRoleById.set(info.id, info.role);
       }
       return;
     }
@@ -257,32 +218,42 @@ export function createOpenCodeTranslator(writer: UIMessageStreamWriter, options:
       // The user's prompt echoes back as parts too — only assistant-message
       // parts belong in the assistant stream. message.updated always precedes
       // its parts, so an unknown message id is treated as not-assistant.
-      const role = part.messageID ? state.messageRoleById.get(part.messageID) : undefined;
+      const role = part.messageID ? messageRoleById.get(part.messageID) : undefined;
       if (role !== "assistant") return;
 
-      if (part.type === "text") {
-        streamTextLike(state.textParts, part, p.delta, "text");
-      } else if (part.type === "reasoning") {
-        streamTextLike(state.reasoningParts, part, p.delta, "reasoning");
-      } else if (part.type === "tool") {
-        handleToolPart(part);
-      }
+      if (part.type === "text") streamTextPart(part, "text", p.delta);
+      else if (part.type === "reasoning") streamTextPart(part, "reasoning", p.delta);
+      else if (part.type === "tool") handleToolPart(part);
       // step-start / step-finish / snapshot / file → nothing to render.
+      return;
+    }
+
+    if (t === "message.part.delta") {
+      if (p.field === "text" && typeof p.partID === "string" && typeof p.delta === "string") {
+        streamTextDelta(p.partID, p.delta);
+      }
       return;
     }
 
     if (t === "session.status") {
       const status = p.status;
       if (status?.type === "retry") {
-        emit({
+        out.retrying(retryFromOpenCodeStatus(status));
+        // Released iOS builds read this part by name.
+        out.write({
           type: "data-opencode-status",
           data: {
             status: "retrying",
             ...(status.message ? { message: String(status.message) } : {}),
           },
           transient: true,
-        } as unknown as UIMessageChunk);
+        } as never);
       }
+      return;
+    }
+
+    if (t === "session.compacted") {
+      out.working();
       return;
     }
 
@@ -291,14 +262,24 @@ export function createOpenCodeTranslator(writer: UIMessageStreamWriter, options:
   }
 
   function push(event: OpenCodeBridgeEvent) {
-    ensureStarted();
+    out.ensureStarted();
+    if (out.handleShared(event as { type: string } & Record<string, unknown>)) return;
     switch (event.type) {
+      case "ready":
+        // The bridge is up; it starts the opencode server and opens a session.
+        out.startupPhase("session");
+        break;
+      case "session_started":
+        // Also captured by the route. The prompt goes to the model next.
+        out.startupPhase("model");
+        break;
       case "oc_event":
         if (event.event) handleOcEvent(event.event);
         break;
       case "usage":
         // Same consumer as the CC path's usage part: the context-usage bar.
-        emit({
+        out.working();
+        out.write({
           type: "data-opencode-usage",
           data: {
             source: event.source,
@@ -307,10 +288,10 @@ export function createOpenCodeTranslator(writer: UIMessageStreamWriter, options:
             ...(typeof event.cost === "number" ? { cost: event.cost } : {}),
           },
           transient: true,
-        } as unknown as UIMessageChunk);
+        } as never);
         break;
       case "compact_boundary":
-        emit({
+        out.write({
           type: "data-opencode-compact-boundary",
           data: {
             trigger: event.trigger,
@@ -318,55 +299,25 @@ export function createOpenCodeTranslator(writer: UIMessageStreamWriter, options:
             at: Date.now(),
           },
           transient: true,
-        } as unknown as UIMessageChunk);
+        } as never);
         break;
       case "end_turn":
-        // On a user abort there's no completed turn to mark — skip the
-        // endTurn synthesis (in-sandbox turns are never auto-resubmitted, so
-        // nothing loops) but still close the stream cleanly.
-        if (!event.aborted) {
-          emit({
-            type: "tool-input-available",
-            toolCallId: "opencode-end-turn",
-            toolName: "endTurn",
-            input: { summary: "Done." },
-          });
-          emit({
-            type: "tool-output-available",
-            toolCallId: "opencode-end-turn",
-            output: "Done.",
-          });
-        }
-        emitFinish("stop");
+        // On a user abort there's no completed turn to mark — the endTurn
+        // synthesis is skipped (in-sandbox turns are never auto-resubmitted,
+        // so nothing loops) but the stream still closes cleanly.
+        out.endTurn("opencode-end-turn", { aborted: event.aborted === true });
         break;
       case "error":
-        emit({ type: "error", errorText: event.error });
-        emitFinish("error");
-        break;
-      case "ready":
-      case "session_started":
-        // session_started is captured by the route; nothing to render.
+        out.bridgeError(
+          event.error,
+          event.info ? failureFromOpenCodeError(event.info, out.context) : undefined,
+        );
         break;
     }
   }
 
-  function end() {
-    for (const [id, entry] of state.textParts) {
-      if (!entry.closed) {
-        try { emit({ type: "text-end", id }); } catch { /* ignore */ }
-      }
-    }
-    for (const [id, entry] of state.reasoningParts) {
-      if (!entry.closed) {
-        try { emit({ type: "reasoning-end", id }); } catch { /* ignore */ }
-      }
-    }
-    state.textParts.clear();
-    state.reasoningParts.clear();
-    state.toolPhase.clear();
-    if (state.started) {
-      try { emitFinish("stop"); } catch { /* ignore */ }
-    }
+  function end(opts: TranslatorEndOptions = {}) {
+    out.end(opts);
   }
 
   return { push, end };

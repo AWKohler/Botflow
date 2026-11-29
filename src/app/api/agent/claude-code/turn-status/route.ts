@@ -13,6 +13,7 @@ import { auth } from "@/lib/auth/server";
 import { requireProjectAccess } from "@/lib/project-access";
 import { getTurnRecord } from "@/lib/agent/claude-code/turn-registry";
 import { getThread } from "@/lib/agent/threads";
+import { getStartupPhase } from "@/lib/agent/startup-phase";
 import { enforce, identifierFor } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
@@ -41,7 +42,10 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ ok: false, error: "Thread not found" }, { status: 404 });
   }
 
-  const record = await getTurnRecord(projectId, threadId);
+  const [record, startupPhase] = await Promise.all([
+    getTurnRecord(projectId, threadId),
+    getStartupPhase(threadId),
+  ]);
   // "active" = there is a turn worth reattaching to: either the bridge may
   // still be running, or it finished normally and the event file holds the
   // tail of the stream the client never saw. A dead record means the bridge
@@ -57,5 +61,13 @@ export async function GET(req: NextRequest) {
     // against the transcript's trailing user message so it never replays a
     // record that belongs to some earlier turn. Null on pre-field records.
     userMessageId: record?.userMessageId ?? null,
+    // Which agent is running it, so the panel can offer what that agent
+    // supports (see capabilities.ts) to someone who did not start the turn.
+    backend: record?.backend ?? null,
+    // Who started it: only they may send messages into it.
+    startedBy: record?.userId ?? null,
+    // What a turn that has no stream yet is doing (waking the sandbox,
+    // installing, launching). Null once the bridge is up.
+    startupPhase,
   });
 }

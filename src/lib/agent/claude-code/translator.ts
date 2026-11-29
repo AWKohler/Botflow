@@ -1,24 +1,47 @@
 /**
- * Translator: NDJSON events from the bridge script → AI SDK UIMessageChunk
- * stream, written to a `UIMessageStreamWriter`.
+ * Translator: NDJSON events from the Claude Code bridge → AI SDK
+ * UIMessageChunk stream, written to a `UIMessageStreamWriter`.
  *
  * The bridge emits SDK messages from `@anthropic-ai/claude-agent-sdk` wrapped
- * in `{ type: "sdk_message", message }`. We unwrap and translate so the
- * existing AgentPanel — which expects AI SDK protocol — renders it the same
- * way as the OpenCode path.
+ * in `{ type: "sdk_message", message }`, plus a few events of its own
+ * (coalesced text deltas, tool starts, the turn summary). This file reads
+ * Claude Code's protocol; everything the two agents share (work items, the
+ * status line, failures, closing open work when a turn ends) lives in
+ * `../translator-core.ts`.
  *
  * Tool names are normalized to lowercase native ("Read" → "read", "Bash" →
- * "bash", etc.) per the design decision; this keeps the UI labels visually
- * consistent with the rest of the app.
+ * "bash", etc.) so labels match the OpenCode path.
  */
-import type { UIMessageChunk, UIMessageStreamWriter } from "ai";
+import type { UIMessageStreamWriter } from "ai";
+import {
+  claudeLimitRejected,
+  failureFromClaudeResult,
+  retryFromClaudeApiRetry,
+  type ClaudeApiRetryMessage,
+  type ClaudeRateLimitInfo,
+  type ClaudeResultMessage,
+} from "../failures";
+import {
+  TurnEmitter,
+  type SharedBridgeEvent,
+  type TranslatorEndOptions,
+  type TranslatorOptions,
+} from "../translator-core";
+import { finishWorkItem, startWorkItem, type WorkItem } from "../work-items";
+
+export type { TranslatorOptions, TranslatorEndOptions } from "../translator-core";
 
 /* ----------------------------- bridge events ----------------------------- */
 
 export type BridgeEvent =
+  | SharedBridgeEvent
   | { type: "ready" }
   | { type: "session_started"; sessionId: string }
   | { type: "sdk_message"; message: SDKMessage }
+  /** Streamed text, batched by the bridge (one event per ~50ms, not per token). */
+  | { type: "text_delta"; messageId: string; index: number; kind: "text" | "thinking"; delta: string }
+  /** The model began a tool call; its input is still streaming. */
+  | { type: "tool_start"; id: string; name: string }
   | { type: "tool_request"; reqId: number; tool: string; input: unknown }
   | {
       type: "usage";
@@ -40,12 +63,12 @@ export type BridgeEvent =
  *  We don't depend on the SDK directly in our Next.js bundle, so we model
  *  only the fields we actually read. */
 interface SDKMessage {
-  type?: string; // "assistant" | "user" | "result" | "system" | ...
+  type?: string; // "assistant" | "user" | "result" | "system" | "rate_limit_event" | ...
   subtype?: string;
   session_id?: string;
   message?: {
     role?: "assistant" | "user";
-    content?: ContentBlock[];
+    content?: ContentBlock[] | string;
     id?: string;
   };
   /** Set on assistant/user messages produced INSIDE a Task subagent. Its value
@@ -53,10 +76,25 @@ interface SDKMessage {
    *  subagent's inner work under the parent Task step in the UI instead of
    *  flattening it into the main thread. `null`/absent on the main thread. */
   parent_tool_use_id?: string | null;
+  /** On tool-result user messages: the tool's structured output (per tool). */
+  tool_use_result?: unknown;
   // Result message:
   result?: string;
+  errors?: string[];
   is_error?: boolean;
+  api_error_status?: number | null;
+  terminal_reason?: string;
   usage?: unknown;
+  // system/api_retry:
+  attempt?: number;
+  max_retries?: number;
+  retry_delay_ms?: number;
+  error_status?: number | null;
+  error?: string;
+  // system/status:
+  status?: string;
+  // rate_limit_event:
+  rate_limit_info?: ClaudeRateLimitInfo;
 }
 
 /** One step inside a subagent's inner timeline, surfaced to the UI as part of
@@ -71,6 +109,8 @@ export type SubagentStep =
       input: unknown;
       status: "running" | "done" | "error";
       output?: string;
+      /** The step as a work item (absent on turns saved before work items). */
+      item?: WorkItem;
     };
 
 type ContentBlock =
@@ -103,6 +143,10 @@ export function normalizeToolName(name: string): string {
     case "BashOutput":
     case "KillShell":
       return name.toLowerCase();
+    case "Agent":
+      // Newer CLIs renamed the Task tool; the panel nests a subagent's steps
+      // under a tool called "task".
+      return "task";
     case "AskUserQuestion":
       // Claude Code's native question tool. The bridge answers it through the
       // same host ask_question flow as the MCP tool; renaming it here lets the
@@ -150,154 +194,113 @@ function convertNativeQuestionInput(input: unknown): unknown {
   };
 }
 
-/* --------------------------- translator state --------------------------- */
+/* ------------------------------- translator ------------------------------ */
 
-interface State {
-  writer: UIMessageStreamWriter;
-  /** True after we've emitted the first `start` chunk. */
-  started: boolean;
-  /** True once a `finish` chunk has been emitted (via end_turn / error / end()).
-   *  Used to suppress duplicate finishes — a second `finish` in the stream
-   *  causes AI SDK's useChat to split the assistant turn into multiple
-   *  bubbles, which is exactly the "three greetings to one hello" bug. */
-  finished: boolean;
-  /** Set of text content-block ids we've already opened. */
-  openTextIds: Set<string>;
-  /** Set of tool-call ids we've already opened. */
-  openToolIds: Set<string>;
-  /** Tool name (normalized) for each tool-call id, so we can emit it on close. */
-  toolNamesById: Map<string, string>;
-  /** Raw inputs for each tool-call id so we can include them on tool-input-available. */
-  toolInputsById: Map<string, unknown>;
-  /** Accumulated inner steps for each Task subagent, keyed by the parent Task
-   *  tool-use id. Emitted as a single reconciled `data-claude-code-subagent`
-   *  part per subagent so the UI can nest the work under its Task step. */
-  subagents: Map<string, SubagentStep[]>;
-}
-
-/** Options shared by both translators. */
-export interface TranslatorOptions {
-  /** Id for the assistant message this turn produces. A deterministic id
-   *  (assistantMessageIdForTurn) lets the live stream, a reattach replay, and
-   *  the server-side persistence all write the SAME message. */
-  messageId?: string;
+/** A text or thinking block the bridge is streaming. */
+interface StreamedBlock {
+  index: number;
+  kind: "text" | "reasoning";
+  partId: string;
+  emitted: string;
+  done: boolean;
 }
 
 export function createTranslator(writer: UIMessageStreamWriter, options: TranslatorOptions = {}): {
   push: (event: BridgeEvent) => void;
-  end: () => void;
+  end: (opts?: TranslatorEndOptions) => void;
 } {
-  const state: State = {
-    writer,
-    started: false,
-    finished: false,
-    openTextIds: new Set(),
-    openToolIds: new Set(),
-    toolNamesById: new Map(),
-    toolInputsById: new Map(),
-    subagents: new Map(),
-  };
+  const out = new TurnEmitter(writer, options);
+  /** Blocks streamed so far, per assistant message id. */
+  const streamed = new Map<string, StreamedBlock[]>();
+  /** Accumulated inner steps for each Task subagent, keyed by the parent Task
+   *  tool-use id. Emitted as a single reconciled `data-claude-code-subagent`
+   *  part per subagent so the UI can nest the work under its Task step. */
+  const subagents = new Map<string, SubagentStep[]>();
+  let blockCounter = 0;
+  let lastRateLimit: ClaudeRateLimitInfo | null = null;
 
-  function emitFinish(reason: "stop" | "error") {
-    if (state.finished) return;
-    state.finished = true;
-    emit({ type: "finish-step" });
-    emit({ type: "finish", finishReason: reason });
+  function contentBlocks(message: SDKMessage["message"]): ContentBlock[] {
+    return Array.isArray(message?.content) ? message.content : [];
   }
 
-  function ensureStarted() {
-    if (state.started) return;
-    state.started = true;
-    writer.write(options.messageId ? { type: "start", messageId: options.messageId } : { type: "start" });
-    writer.write({ type: "start-step" });
+  /* ------------------------------ main thread ---------------------------- */
+
+  function handleTextDelta(event: Extract<BridgeEvent, { type: "text_delta" }>) {
+    if (!event.delta) return;
+    const kind = event.kind === "thinking" ? "reasoning" : "text";
+    let blocks = streamed.get(event.messageId);
+    if (!blocks) {
+      blocks = [];
+      streamed.set(event.messageId, blocks);
+    }
+    let block = blocks.find((b) => b.index === event.index);
+    if (!block) {
+      block = {
+        index: event.index,
+        kind,
+        partId: `${kind === "text" ? "t" : "r"}-${event.messageId}-${event.index}`,
+        emitted: "",
+        done: false,
+      };
+      blocks.push(block);
+      out.textStart(block.partId, kind);
+    }
+    if (block.done) return;
+    block.emitted += event.delta;
+    out.textDelta(block.partId, event.delta);
   }
 
-  function emit(chunk: UIMessageChunk) {
-    writer.write(chunk);
+  /**
+   * A completed text or thinking block. If the bridge streamed it, finish
+   * that stream (sending whatever the deltas had not yet covered); if not
+   * (an older bridge, or a block that never streamed), write it whole.
+   */
+  function completeTextBlock(messageId: string | undefined, kind: "text" | "reasoning", full: string) {
+    const block = messageId ? streamed.get(messageId)?.find((b) => b.kind === kind && !b.done) : undefined;
+    if (block) {
+      if (full.startsWith(block.emitted)) out.textDelta(block.partId, full.slice(block.emitted.length));
+      block.done = true;
+      out.textEnd(block.partId);
+      return;
+    }
+    if (!full) return;
+    out.textBlock(`${kind === "text" ? "t" : "r"}-${blockCounter++}-${Date.now()}`, kind, full);
   }
 
   function handleAssistant(message: SDKMessage["message"]) {
-    const blocks = message?.content ?? [];
-    for (const block of blocks) {
+    for (const block of contentBlocks(message)) {
       if (block.type === "text") {
-        const textBlock = block as { type: "text"; text: string };
-        const id = `t-${state.openTextIds.size}-${Date.now()}`;
-        state.openTextIds.add(id);
-        emit({ type: "text-start", id });
-        if (textBlock.text) {
-          emit({ type: "text-delta", id, delta: textBlock.text });
-        }
-        emit({ type: "text-end", id });
-        state.openTextIds.delete(id);
+        completeTextBlock(message?.id, "text", (block as { text: string }).text ?? "");
+      } else if (block.type === "thinking") {
+        completeTextBlock(message?.id, "reasoning", (block as { thinking: string }).thinking ?? "");
       } else if (block.type === "tool_use") {
-        const toolBlock = block as {
-          type: "tool_use";
-          id: string;
-          name: string;
-          input: unknown;
-        };
-        const toolCallId = toolBlock.id;
-        const toolName = normalizeToolName(toolBlock.name);
+        const toolBlock = block as { id: string; name: string; input: unknown };
         const input =
           toolBlock.name === "AskUserQuestion"
             ? convertNativeQuestionInput(toolBlock.input)
             : toolBlock.input;
-        state.openToolIds.add(toolCallId);
-        state.toolNamesById.set(toolCallId, toolName);
-        state.toolInputsById.set(toolCallId, input);
-
-        emit({ type: "tool-input-start", toolCallId, toolName });
-        emit({
-          type: "tool-input-available",
-          toolCallId,
-          toolName,
-          input: input ?? {},
-        });
-      } else if (block.type === "thinking") {
-        // Thinking tokens — surface as reasoning so the UI can display them
-        // if it wants. Our current AgentPanel doesn't render reasoning
-        // separately, so this is a no-op for now but future-proof.
-        const id = `r-${Date.now()}`;
-        const thinkingBlock = block as { type: "thinking"; thinking: string };
-        emit({ type: "reasoning-start", id });
-        if (thinkingBlock.thinking) {
-          emit({ type: "reasoning-delta", id, delta: thinkingBlock.thinking });
-        }
-        emit({ type: "reasoning-end", id });
+        out.toolInput(toolBlock.id, normalizeToolName(toolBlock.name), input, toolBlock.name);
       }
     }
   }
 
-  function handleUserMessage(message: SDKMessage["message"]) {
-    // The SDK echoes tool_result blocks as user messages. We translate each
-    // into a tool-output-available chunk so the UI shows the result attached
-    // to its originating tool call.
-    const blocks = message?.content ?? [];
-    for (const block of blocks) {
-      if (block.type === "tool_result") {
-        const trBlock = block as {
-          type: "tool_result";
-          tool_use_id: string;
-          content: unknown;
-          is_error?: boolean;
-        };
-        const toolCallId = trBlock.tool_use_id;
-        if (trBlock.is_error) {
-          const errorText = stringifyContent(trBlock.content);
-          emit({ type: "tool-output-error", toolCallId, errorText });
-        } else {
-          emit({
-            type: "tool-output-available",
-            toolCallId,
-            output: trBlock.content ?? "",
-          });
-        }
-        state.openToolIds.delete(toolCallId);
+  function handleUserMessage(m: SDKMessage) {
+    // The SDK echoes tool_result blocks as user messages. Each becomes the
+    // result of its originating tool call.
+    const results = contentBlocks(m.message).filter((b) => b.type === "tool_result");
+    for (const block of results) {
+      const tr = block as { tool_use_id: string; content: unknown; is_error?: boolean };
+      // The structured result describes the message's one tool call.
+      const native = results.length === 1 ? m.tool_use_result : undefined;
+      if (tr.is_error) {
+        out.toolResult(tr.tool_use_id, { error: stringifyContent(tr.content), native });
+      } else {
+        out.toolResult(tr.tool_use_id, { output: tr.content ?? "", native });
       }
     }
   }
 
-  /* ----------------------------- subagents ----------------------------- */
+  /* ------------------------------- subagents ----------------------------- */
 
   /** Cap on per-step output/text so a chatty subagent can't bloat the
    *  persisted message payload. The full output still lives in the sandbox; the
@@ -305,16 +308,16 @@ export function createTranslator(writer: UIMessageStreamWriter, options: Transla
   const SUBAGENT_TEXT_CAP = 2000;
 
   function emitSubagent(parentId: string) {
-    emit({
+    out.write({
       type: "data-claude-code-subagent",
       // Stable id → AI SDK reconciles each snapshot in place rather than
       // appending a new part per update. One part per subagent.
       id: parentId,
       data: {
         parentToolUseId: parentId,
-        steps: state.subagents.get(parentId) ?? [],
+        steps: subagents.get(parentId) ?? [],
       },
-    } as unknown as UIMessageChunk);
+    } as never);
   }
 
   /** Assistant message emitted from inside a Task subagent. We accumulate its
@@ -322,8 +325,8 @@ export function createTranslator(writer: UIMessageStreamWriter, options: Transla
    *  writing them to the main stream (which would attribute the subagent's work
    *  to the top-level assistant). */
   function handleSubagentAssistant(parentId: string, message: SDKMessage["message"]) {
-    const steps = state.subagents.get(parentId) ?? [];
-    for (const block of message?.content ?? []) {
+    const steps = subagents.get(parentId) ?? [];
+    for (const block of contentBlocks(message)) {
       if (block.type === "text") {
         const text = (block as { text: string }).text;
         if (text) steps.push({ kind: "text", text: text.slice(0, SUBAGENT_TEXT_CAP) });
@@ -338,73 +341,136 @@ export function createTranslator(writer: UIMessageStreamWriter, options: Transla
           toolName: normalizeToolName(tb.name),
           input: tb.input ?? {},
           status: "running",
+          item: startWorkItem({ id: tb.id, name: tb.name, input: tb.input }, { root: out.workspaceRoot }),
         });
       }
     }
-    state.subagents.set(parentId, steps);
+    subagents.set(parentId, steps);
     emitSubagent(parentId);
   }
 
   /** Tool_result echoed back inside a subagent — match it to its in-flight tool
    *  step by tool_use_id and attach the output. */
-  function handleSubagentUser(parentId: string, message: SDKMessage["message"]) {
-    const steps = state.subagents.get(parentId);
+  function handleSubagentUser(parentId: string, m: SDKMessage) {
+    const steps = subagents.get(parentId);
     if (!steps) return;
-    for (const block of message?.content ?? []) {
-      if (block.type !== "tool_result") continue;
+    const results = contentBlocks(m.message).filter((b) => b.type === "tool_result");
+    for (const block of results) {
       const tr = block as { tool_use_id: string; content: unknown; is_error?: boolean };
-      const step = steps.find(
-        (s) => s.kind === "tool" && s.toolCallId === tr.tool_use_id,
-      );
+      const step = steps.find((s) => s.kind === "tool" && s.toolCallId === tr.tool_use_id);
       if (step && step.kind === "tool") {
-        step.output = stringifyContent(tr.content).slice(0, SUBAGENT_TEXT_CAP);
+        const text = stringifyContent(tr.content);
+        step.output = text.slice(0, SUBAGENT_TEXT_CAP);
         step.status = tr.is_error ? "error" : "done";
+        if (step.item) {
+          step.item = finishWorkItem(
+            step.item,
+            tr.is_error
+              ? { error: text }
+              : { output: tr.content, native: results.length === 1 ? m.tool_use_result : undefined },
+            { root: out.workspaceRoot },
+          );
+        }
       }
     }
     emitSubagent(parentId);
   }
 
+  /** The turn is over: a subagent step still running never finished. */
+  function settleSubagents() {
+    for (const [parentId, steps] of subagents) {
+      let changed = false;
+      for (const step of steps) {
+        if (step.kind === "tool" && step.status === "running") {
+          step.status = "error";
+          step.output = "Interrupted: the turn ended before this finished.";
+          if (step.item) step.item = { ...step.item, status: "interrupted" };
+          changed = true;
+        }
+      }
+      if (changed) {
+        try { emitSubagent(parentId); } catch { /* writer closed */ }
+      }
+    }
+  }
+
+  /* -------------------------------- events ------------------------------- */
+
+  function handleSdkMessage(m: SDKMessage) {
+    const t = m.type;
+    // Messages tagged with parent_tool_use_id originate inside a Task
+    // subagent — route them to the nested subagent timeline rather than the
+    // main thread.
+    const parentId =
+      typeof m.parent_tool_use_id === "string" && m.parent_tool_use_id ? m.parent_tool_use_id : null;
+
+    if (t === "assistant") {
+      if (parentId) handleSubagentAssistant(parentId, m.message);
+      else handleAssistant(m.message);
+      return;
+    }
+    if (t === "user") {
+      if (parentId) handleSubagentUser(parentId, m);
+      else handleUserMessage(m);
+      return;
+    }
+    if (t === "system") {
+      if (m.subtype === "init") {
+        // The session is open; the first request to the model is next.
+        out.startupPhase("model");
+      } else if (m.subtype === "api_retry") {
+        out.retrying(retryFromClaudeApiRetry(m as ClaudeApiRetryMessage));
+      } else if (m.subtype === "status" && m.status === "compacting") {
+        out.compacting();
+      }
+      return;
+    }
+    if (t === "rate_limit_event") {
+      if (m.rate_limit_info) lastRateLimit = m.rate_limit_info;
+      return;
+    }
+    if (t === "result") {
+      // The finish itself is written on end_turn; this only records why the
+      // turn failed, if it did.
+      const failure = failureFromClaudeResult(
+        m as ClaudeResultMessage,
+        claudeLimitRejected(lastRateLimit) ? lastRateLimit : null,
+        out.context,
+      );
+      if (failure) out.fail(failure);
+    }
+    // Everything else (hook events, tool progress, …) has nothing to render.
+  }
+
   function push(event: BridgeEvent) {
-    ensureStarted();
+    out.ensureStarted();
+    if (out.handleShared(event as { type: string } & Record<string, unknown>)) return;
     switch (event.type) {
+      case "ready":
+        // The bridge process is up and is opening the agent's session.
+        out.startupPhase("session");
+        break;
       case "session_started":
         // Stored by the route; not surfaced to the UI.
         break;
-      case "sdk_message": {
-        const m = event.message;
-        if (!m) return;
-        const t = m.type;
-        // Messages tagged with parent_tool_use_id originate inside a Task
-        // subagent — route them to the nested subagent timeline rather than the
-        // main thread.
-        const parentId =
-          typeof m.parent_tool_use_id === "string" && m.parent_tool_use_id
-            ? m.parent_tool_use_id
-            : null;
-        if (t === "assistant") {
-          if (parentId) handleSubagentAssistant(parentId, m.message);
-          else handleAssistant(m.message);
-        } else if (t === "user") {
-          if (parentId) handleSubagentUser(parentId, m.message);
-          else handleUserMessage(m.message);
-        } else if (t === "result") {
-          // Final result — we'll emit finish on end_turn.
-          if (m.is_error && m.result) {
-            emit({ type: "error", errorText: m.result });
-          }
-        }
-        // "system", "stream_event", etc. → ignored for now.
+      case "sdk_message":
+        if (event.message) handleSdkMessage(event.message);
         break;
-      }
+      case "text_delta":
+        handleTextDelta(event);
+        break;
+      case "tool_start":
+        if (event.id) out.toolStarted(event.id, normalizeToolName(event.name));
+        break;
       case "tool_request":
         // Host RPC — not surfaced to the UI directly. The route handles it
         // and the response flows back through SDK messages.
         break;
       case "usage":
-        // Forward the SDK's real token usage as a custom data part. The
-        // AgentPanel reads these to drive the context-usage bar; everything
-        // else ignores them.
-        emit({
+        // The SDK's real token usage, for the context-usage bar. Fresh usage
+        // also means the model answered: any retry notice is over.
+        out.working();
+        out.write({
           type: "data-claude-code-usage",
           data: {
             source: event.source,
@@ -412,12 +478,13 @@ export function createTranslator(writer: UIMessageStreamWriter, options: Transla
             breakdown: event.breakdown,
           },
           transient: true,
-        } as UIMessageChunk);
+        } as never);
         break;
       case "compact_boundary":
         // Auto- or user-initiated compaction. The next assistant usage will
         // be much smaller; the UI marks the boundary and resets the bar.
-        emit({
+        out.working();
+        out.write({
           type: "data-claude-code-compact-boundary",
           data: {
             trigger: event.trigger,
@@ -425,57 +492,31 @@ export function createTranslator(writer: UIMessageStreamWriter, options: Transla
             at: Date.now(),
           },
           transient: true,
-        } as UIMessageChunk);
+        } as never);
         break;
       case "compacting":
-        // Transient status — the UI can show a "compacting…" hint while it
-        // happens. Optional; ignored if the UI doesn't render it.
-        emit({
+        out.compacting();
+        // Released iOS builds read this part by name.
+        out.write({
           type: "data-claude-code-status",
           data: { status: "compacting" },
           transient: true,
-        } as UIMessageChunk);
+        } as never);
         break;
       case "end_turn":
-        // Synthesize an endTurn tool call so the existing UI's end-of-turn
-        // detection (which looks for a tool named "endTurn") fires. We pass a
-        // stable id so re-renders don't dup it.
-        emit({
-          type: "tool-input-available",
-          toolCallId: "claude-code-end-turn",
-          toolName: "endTurn",
-          input: { summary: "Done." },
-        });
-        emit({
-          type: "tool-output-available",
-          toolCallId: "claude-code-end-turn",
-          output: "Done.",
-        });
-        emitFinish("stop");
+        settleSubagents();
+        out.endTurn("claude-code-end-turn");
         break;
       case "error":
-        emit({ type: "error", errorText: event.error });
-        emitFinish("error");
-        break;
-      case "ready":
+        settleSubagents();
+        out.bridgeError(event.error);
         break;
     }
   }
 
-  function end() {
-    // Close any still-open text/tool blocks so the client doesn't hang on
-    // dangling streams.
-    for (const id of state.openTextIds) {
-      try { emit({ type: "text-end", id }); } catch { /* ignore */ }
-    }
-    state.openTextIds.clear();
-    state.openToolIds.clear();
-    if (state.started) {
-      // Backstop finish — no-ops if end_turn / error already emitted one.
-      // A duplicate `finish` chunk causes useChat to split the turn into
-      // multiple bubbles, so we MUST guard against double-emitting it.
-      try { emitFinish("stop"); } catch { /* ignore */ }
-    }
+  function end(opts: TranslatorEndOptions = {}) {
+    if (opts.turnOver || out.isTerminal) settleSubagents();
+    out.end(opts);
   }
 
   return { push, end };

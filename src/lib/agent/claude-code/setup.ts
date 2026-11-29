@@ -110,7 +110,10 @@ function installMarkerToken(): string {
   return `sdk=${CLAUDE_AGENT_SDK_VERSION};cli=${CLAUDE_CODE_CLI_VERSION}`;
 }
 
-export async function ensureClaudeInstalled(projectId: string): Promise<
+export async function ensureClaudeInstalled(
+  projectId: string,
+  opts?: { /** Called when a real install starts (the slow path). */ onInstalling?: () => void | Promise<void> },
+): Promise<
   { ok: true } | { ok: false; error: string }
 > {
   const sandbox = await getOrCreatePersistentSandbox(projectId);
@@ -131,6 +134,7 @@ export async function ensureClaudeInstalled(projectId: string): Promise<
   if ((await check.stdout()).trim() === "OK") {
     return { ok: true };
   }
+  await opts?.onInstalling?.();
 
   // Step 1: prepare the bridge directory in $HOME (no sudo needed).
   // We write a minimal package.json by hand instead of `npm init -y` —

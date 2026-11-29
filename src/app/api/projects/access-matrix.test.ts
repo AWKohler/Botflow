@@ -158,6 +158,9 @@ const POLICY: Record<string, Access> = {
   'POST threads/[threadId]/queue': 'editor',
   'POST threads/[threadId]/queue/drain': 'editor',
   'DELETE threads/[threadId]/queue/[queueId]': 'editor',
+  'POST threads/[threadId]/steer': 'editor',
+  'POST threads/[threadId]/rewind': 'editor',
+  'POST threads/[threadId]/rewind/redo': 'editor',
 };
 
 /**

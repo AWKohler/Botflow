@@ -10,7 +10,9 @@
  *   { type: "usage", tokens, breakdown, cost }   (from assistant message.updated)
  *   { type: "compact_boundary", trigger, preTokens }
  *   { type: "end_turn", aborted? }
- *   { type: "error", error }
+ *   { type: "error", error, info? }              (info: the session error's fields)
+ * plus the events both bridges share: context, steer, steer_unsent,
+ * turn_summary (see src/lib/agent/translator-core.ts).
  *
  * Mechanics (locked by the 1.17.13 integration spike — see
  * docs/features/opencode-agent.md):
@@ -51,6 +53,9 @@
  *     appendPromptPath: string,                          // instructions file
  *     opencodeBin: string,                               // absolute binary path
  *     abortPath: string,                                 // sentinel file
+ *     turnId?: string,                                   // names this turn's checkpoints
+ *     context?: { provider, billing },                   // who pays; failure wording
+ *     checkpoints?: boolean,                             // false turns snapshots off
  *     mcp?: {
  *       scriptPath: string,
  *       apiBase: string,
@@ -61,7 +66,10 @@
  *   }
  */
 
-export const OPENCODE_SCRIPTS_VERSION = "17";
+import { CHECKPOINT_LIB_SOURCE } from "../checkpoints/script";
+import { STEER_LIB_SOURCE } from "../steer-script";
+
+export const OPENCODE_SCRIPTS_VERSION = "18";
 
 export const OPENCODE_BRIDGE_SOURCE = `#!/usr/bin/env node
 /* eslint-disable */
@@ -73,6 +81,8 @@ import { spawn } from "node:child_process";
 import { readFile, writeFile, access, unlink } from "node:fs/promises";
 import { appendFileSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs";
 import { dirname } from "node:path";
+${CHECKPOINT_LIB_SOURCE}
+${STEER_LIB_SOURCE}
 
 // Tee every event to BOTFLOW_EVENT_FILE (in addition to stdout) — same
 // contract as the CC bridge (v25): the file is what lets the host re-attach
@@ -138,8 +148,20 @@ function noteToolStarted(id, name, input) {
   if (progressTimer.unref) progressTimer.unref();
 }
 
-function fail(message) {
-  emit({ type: "error", error: message });
+// Set once the turn has a checkpoint: writes the turn's summary (changed
+// files, whether it can be undone). Every way out calls it BEFORE the
+// terminal event, because readers stop at that event.
+let emitTurnSummary = function () {};
+
+// Set once the bridge has been told to stop (SIGTERM). The stop handler
+// writes the turn's ending; nothing else may write another after it.
+let stopRequested = false;
+
+function fail(message, info) {
+  if (stopRequested) return;
+  try { steerClose(); } catch {}
+  try { emitTurnSummary(); } catch {}
+  emit({ type: "error", error: message, ...(info ? { info } : {}) });
   process.exit(1);
 }
 
@@ -195,6 +217,9 @@ const {
   abortPath,
   mcp,
   provider: providerConfig,
+  turnId,
+  context,
+  checkpoints,
 } = config;
 
 if (!opencodeBin || !model || !model.providerID || !model.modelID) {
@@ -213,6 +238,48 @@ if (pidFile) {
 }
 
 emit({ type: "ready" });
+emit({ type: "context", ...(context && typeof context === "object" ? context : {}), ...(cwd ? { cwd } : {}) });
+
+// ---------------------------------------------------------------------------
+// Checkpoint: record the workspace before the agent touches it. The turn's
+// summary compares it with the state at the end.
+// ---------------------------------------------------------------------------
+let checkpointBefore = null;
+if (turnId && checkpoints !== false) {
+  ckptPrune();
+  checkpointBefore = ckptSnapshot("turn/" + turnId + "/pre");
+}
+let summaryDone = false;
+// "hurry" is set when the bridge is being stopped: the host waits only a few
+// seconds for us, so the closing snapshot gets two of them.
+emitTurnSummary = function (hurry) {
+  if (summaryDone || !turnId) return;
+  summaryDone = true;
+  let files = [];
+  let truncated = false;
+  let filesKnown = false;
+  if (checkpointBefore) {
+    const after = ckptSnapshot("turn/" + turnId + "/post", hurry ? 2000 : 0);
+    if (after) {
+      const diff = ckptChangedFiles(checkpointBefore, after);
+      if (!diff.failed) {
+        files = diff.files;
+        truncated = diff.truncated;
+        filesKnown = true;
+      }
+    }
+  }
+  emit({
+    type: "turn_summary",
+    turnId,
+    // Undo needs only the snapshot from before the turn.
+    checkpoint: Boolean(checkpointBefore),
+    files,
+    ...(truncated ? { truncated: true } : {}),
+    // The turn can be undone, but what it changed could not be listed.
+    ...(checkpointBefore && !filesKnown ? { filesUnknown: true } : {}),
+  });
+};
 
 // ---------------------------------------------------------------------------
 // opencode.json — passed inline via OPENCODE_CONFIG_CONTENT (highest
@@ -305,12 +372,19 @@ process.on("exit", killServer);
 // the session (best-effort, so opencode records a clean abort), nuke the
 // server process group, and exit.
 process.on("SIGTERM", () => {
-  try { emit({ type: "error", error: "Turn stopped (superseded by a new turn or stopped by the user)." }); } catch {}
+  if (stopRequested) return;
+  // From here the stop handler owns the turn's ending: the abort below makes
+  // the session report idle or an abort error, which must not write a second one.
+  stopRequested = true;
+  // Stop the agent first so the snapshot below is of files at rest.
   try {
     if (sessionId) {
       api("POST", "/session/" + encodeURIComponent(sessionId) + "/abort").catch(() => {});
     }
   } catch {}
+  try { steerClose(); } catch {}
+  try { emitTurnSummary(true); } catch {}
+  try { emit({ type: "error", error: "Turn stopped (superseded by a new turn or stopped by the user)." }); } catch {}
   setTimeout(() => {
     killServer();
     process.exit(1);
@@ -414,12 +488,58 @@ function extractSessionID(event) {
   return null;
 }
 
+// A steer is a second prompt sent to the busy session; opencode folds it
+// into the running loop. One sent just as the session goes idle starts the
+// loop again instead, so "idle" right after a steer is not yet the end.
+let lastSteerAt = 0;
+let finishTimer = null;
+const STEER_SETTLE_MS = 4000;
+
 function finish(aborted) {
-  if (finished) return;
+  if (finished || stopRequested) return;
   finished = true;
+  if (finishTimer) { clearTimeout(finishTimer); finishTimer = null; }
+  // Steers that arrived too late go back to the host, which queues them.
+  for (const steer of steerClose()) {
+    emit({ type: "steer_unsent", id: steer.id, text: steer.text, ...(steer.userId ? { userId: steer.userId } : {}) });
+  }
+  emitTurnSummary();
   emit({ type: "end_turn", ...(aborted ? { aborted: true } : {}) });
   killServer();
   notifyTurnFinished().finally(() => process.exit(0));
+}
+
+/** The session went idle: end the turn, unless a steer may still restart it. */
+function finishWhenSettled(aborted) {
+  if (finished || finishTimer) return;
+  const wait = aborted ? 0 : lastSteerAt + STEER_SETTLE_MS - Date.now();
+  if (wait <= 0) return finish(aborted);
+  finishTimer = setTimeout(() => { finishTimer = null; finish(aborted); }, wait);
+}
+
+/** The session is working again: an end that was waiting to settle is off. */
+function cancelPendingFinish() {
+  if (finishTimer) { clearTimeout(finishTimer); finishTimer = null; }
+}
+
+async function sendSteer(steer) {
+  if (finished || abortRequested) {
+    emit({ type: "steer_unsent", id: steer.id, text: steer.text, ...(steer.userId ? { userId: steer.userId } : {}) });
+    return;
+  }
+  lastSteerAt = Date.now();
+  try {
+    const res = await api("POST", "/session/" + encodeURIComponent(sessionId) + "/prompt_async", {
+      model: { providerID: model.providerID, modelID: model.modelID },
+      tools: { question: false },
+      parts: [{ type: "text", text: steer.text }],
+    });
+    if (res.status !== 204 && !res.ok) throw new Error("HTTP " + res.status);
+    lastSteerAt = Date.now();
+    emit({ type: "steer", id: steer.id, text: steer.text, ...(steer.userId ? { userId: steer.userId } : {}) });
+  } catch {
+    emit({ type: "steer_unsent", id: steer.id, text: steer.text, ...(steer.userId ? { userId: steer.userId } : {}) });
+  }
 }
 
 function handleEvent(event) {
@@ -460,20 +580,32 @@ function handleEvent(event) {
     }).catch(() => {});
   } else if (t === "session.status") {
     const statusType = p.status && p.status.type;
-    if (statusType === "busy" || statusType === "retry") seenBusy = true;
-    else if (statusType === "idle" && promptAccepted && seenBusy) finish(abortRequested);
+    if (statusType === "busy" || statusType === "retry") { seenBusy = true; cancelPendingFinish(); }
+    else if (statusType === "idle" && promptAccepted && seenBusy) finishWhenSettled(abortRequested);
   } else if (t === "session.idle") {
-    if (promptAccepted && seenBusy) finish(abortRequested);
+    if (promptAccepted && seenBusy) finishWhenSettled(abortRequested);
   } else if (t === "session.error") {
     const name = p.error && p.error.name ? String(p.error.name) : "";
     if (name.includes("Aborted")) {
       // User abort — a normal end, not a failure.
       finish(true);
     } else {
-      const message = p.error && p.error.data && p.error.data.message
-        ? String(p.error.data.message)
-        : (name || "Unknown session error");
-      emit({ type: "error", error: name ? name + ": " + message : message });
+      if (stopRequested) return;
+      const data = (p.error && p.error.data) || {};
+      const message = data.message ? String(data.message) : (name || "Unknown session error");
+      // The structured fields let the host tell a usage limit from an outage
+      // from bad credentials without reading the text.
+      const info = {
+        ...(name ? { name } : {}),
+        message,
+        ...(typeof data.statusCode === "number" ? { statusCode: data.statusCode } : {}),
+        ...(typeof data.isRetryable === "boolean" ? { isRetryable: data.isRetryable } : {}),
+        ...(typeof data.responseBody === "string" ? { responseBody: data.responseBody.slice(0, 2000) } : {}),
+      };
+      finished = true;
+      try { steerClose(); } catch {}
+      emitTurnSummary();
+      emit({ type: "error", error: name ? name + ": " + message : message, info });
       killServer();
       notifyTurnFinished().finally(() => process.exit(1));
     }
@@ -546,6 +678,9 @@ if (parts.length === 0) fail("Nothing to prompt with (no text or images)");
   }
   promptAccepted = true;
 }
+
+// Accept messages sent into the running turn from here on.
+steerOpen((steer) => { sendSteer(steer); });
 
 // If the prompt was accepted but the session never goes busy, something is
 // wedged (bad model id, provider auth failure that didn't surface as an

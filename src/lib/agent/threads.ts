@@ -6,6 +6,7 @@
  * here takes the projectId alongside the threadId and filters on BOTH, so a
  * thread id from one project can never address another project's thread.
  */
+import { clearUndoRecord } from "./checkpoints/undo-store";
 import { and, count, desc, eq, inArray, isNull } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { getDb } from "@/db";
@@ -42,6 +43,10 @@ export interface ThreadSummary {
   lastTurnEndedAt: string | null;
   /** The live turn, so viewers who didn't start it can follow it. */
   liveTurnId: string | null;
+  /** Which agent is running the live turn (decides what the panel offers). */
+  liveBackend: "claude-code" | "opencode" | null;
+  /** Who started the live turn: only they can send messages into it. */
+  liveTurnUserId: string | null;
   /** Messages waiting for this thread's agent. */
   queued: number;
 }
@@ -132,6 +137,8 @@ export async function setTitleIfEmpty(thread: Thread, promptText: string): Promi
 }
 
 export async function noteTurnStarted(threadId: string): Promise<void> {
+  // A new turn makes whatever a rewind hid unreachable: Redo is over.
+  await clearUndoRecord(threadId).catch(() => {});
   const now = new Date();
   await getDb()
     .update(chatSessions)
@@ -251,6 +258,8 @@ export async function listThreadSummaries(
       updatedAt: r.updatedAt.toISOString(),
       lastTurnEndedAt: r.lastTurnEndedAt?.toISOString() ?? null,
       liveTurnId: live && record ? record.turnId : null,
+      liveBackend: live && record ? (record.backend ?? "claude-code") : null,
+      liveTurnUserId: live && record ? (record.userId ?? null) : null,
       queued: queued.get(r.id) ?? 0,
     };
   });
