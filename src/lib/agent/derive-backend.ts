@@ -59,9 +59,6 @@ export interface DeriveBackendInput {
   } & OpenCodeCredFlags;
   /** From /api/usage/credits. Gates platform-mode models by tier. */
   tier?: "free" | "pro" | "max";
-  /** From the USE_TOGETHER_KIMI server flag (client learns it via
-   *  /api/user-settings). Decides which BYOK key applies to Kimi. */
-  useTogetherKimi?: boolean;
   /** The project has been shared, so ChatGPT (Codex) sign-in — a real token
    *  in the sandbox — must not be used. */
   codexBlocked?: boolean;
@@ -81,12 +78,12 @@ export interface DeriveBackendOutput {
 }
 
 export function deriveAgentBackend(input: DeriveBackendInput): DeriveBackendOutput {
-  const { model, platform, tier, useTogetherKimi } = input;
+  const { model, platform, tier } = input;
   // Only where Codex sign-in would actually have been used (OpenAI models).
   const codexBlocked =
     input.codexBlocked === true &&
     !isAnthropicModel(model) &&
-    openCodeCredModeForModel(model, input.creds, useTogetherKimi === true) === "codex-oauth";
+    openCodeCredModeForModel(model, input.creds) === "codex-oauth";
   const creds = codexBlocked ? { ...input.creds, hasCodexOAuth: false } : input.creds;
 
   if (!platform || !isSandboxPlatform(platform)) {
@@ -105,7 +102,7 @@ export function deriveAgentBackend(input: DeriveBackendInput): DeriveBackendOutp
   };
 
   if (!isAnthropicModel(model)) {
-    const credMode = openCodeCredModeForModel(model, creds, useTogetherKimi === true);
+    const credMode = openCodeCredModeForModel(model, creds);
     if (credMode === "codex-oauth") {
       return { backend: "opencode", runnable: true, reason: "codex_oauth_opencode" };
     }
