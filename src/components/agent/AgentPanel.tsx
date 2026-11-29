@@ -484,13 +484,18 @@ function AgentThreadPanel({
   const [claudeCodeUsage, setClaudeCodeUsage] = useState<{
     tokens: number;
     breakdown: { input: number; output: number; cacheCreate: number; cacheRead: number };
+    /** The window the agent itself reports (Codex does). */
+    contextWindow?: number;
   } | null>(null);
   const [isCompacting, setIsCompacting] = useState(false);
   // Context meter limit: personal-cred Anthropic turns (Claude OAuth/BYOK →
   // the claude-code backend) get the provider's 1M window, not the 200K
   // platform default — otherwise the meter reads "227k / 200k" on a turn
   // that's perfectly within budget. Display only; billing is server-side.
-  const maxTokens = effectiveContextTokens(model, derivedBackend.backend === 'claude-code');
+  const maxTokens =
+    claudeCodeUsage?.contextWindow && claudeCodeUsage.contextWindow > 0
+      ? claudeCodeUsage.contextWindow
+      : effectiveContextTokens(model, derivedBackend.backend === 'claude-code');
 
   // --- First message tracking ---
   const [hasAgentResponded, setHasAgentResponded] = useState(false);
@@ -619,11 +624,13 @@ function AgentThreadPanel({
         const data = p.data as {
           tokens?: number;
           breakdown?: { input: number; output: number; cacheCreate: number; cacheRead: number };
+          contextWindow?: number;
         } | undefined;
         if (data && typeof data.tokens === 'number') {
           setClaudeCodeUsage({
             tokens: data.tokens,
             breakdown: data.breakdown ?? { input: 0, output: 0, cacheCreate: 0, cacheRead: 0 },
+            ...(typeof data.contextWindow === 'number' ? { contextWindow: data.contextWindow } : {}),
           });
           // Receiving fresh usage means compaction (if any) is done.
           setIsCompacting(false);

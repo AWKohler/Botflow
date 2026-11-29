@@ -9,6 +9,19 @@
 import { http, HttpResponse } from "msw";
 import { describe, expect, test, vi } from "vitest";
 import { getUserCredentials, setUserCredentials } from "@/lib/user-credentials";
+
+// Lets a test make the save after a refresh fail.
+const saves = vi.hoisted(() => ({ failing: false }));
+vi.mock("@/lib/user-credentials", async (orig) => {
+  const real = await orig<typeof import("@/lib/user-credentials")>();
+  return {
+    ...real,
+    setUserCredentials: async (...args: Parameters<typeof real.setUserCredentials>) => {
+      if (saves.failing) throw new Error("metadata store unavailable");
+      return real.setUserCredentials(...args);
+    },
+  };
+});
 import { createUser } from "@/test/auth";
 import { setupTestDb } from "@/test/db";
 import { server } from "@/test/network";
@@ -89,6 +102,7 @@ describe("getFreshCodexCredentials", () => {
 
   test("a refresh returns the WHOLE rotated set, never the old refresh token or expiry", async () => {
     await createUser({ id: "u1" });
+    await setUserCredentials("u1", EXPIRED);
     const called = mockRefresh(200, { access_token: "a2", refresh_token: "r2", expires_in: 864000 });
 
     const out = await getFreshCodexCredentials(EXPIRED, "u1");
@@ -109,11 +123,32 @@ describe("getFreshCodexCredentials", () => {
     expect(stored.codexOAuthExpiresAt).toBe(out?.expiresAt);
   });
 
-  test("the rotated set survives a failed save, so the turn still works", async () => {
-    // No createUser: saving to a missing user fails after the rotation.
-    mockRefresh(200, { access_token: "a2", refresh_token: "r2", expires_in: 864000 });
-    const out = await getFreshCodexCredentials(EXPIRED, "no-such-user");
-    expect(out?.refreshToken).toBe("r2");
+  test("the rotated set survives a failed save, and the next request uses it instead of refreshing again", async () => {
+    await createUser({ id: "u-save" });
+    await setUserCredentials("u-save", EXPIRED);
+    const called = mockRefresh(200, { access_token: "a2", refresh_token: "r2", expires_in: 864000 });
+    saves.failing = true;
+    try {
+      const out = await getFreshCodexCredentials(EXPIRED, "u-save");
+      expect(out?.refreshToken).toBe("r2");
+      // Still the old pair in the store, but the rescued copy wins.
+      const again = await getFreshCodexCredentials(await getUserCredentials("u-save"), "u-save");
+      expect(again).toMatchObject({ accessToken: "a2", refreshToken: "r2" });
+      expect(called).toHaveBeenCalledTimes(1);
+    } finally {
+      saves.failing = false;
+    }
+  });
+
+  test("a caller holding stale credentials never sends the already-used refresh token", async () => {
+    await createUser({ id: "u-stale" });
+    await setUserCredentials("u-stale", EXPIRED);
+    const called = mockRefresh(200, { access_token: "a2", refresh_token: "r2", expires_in: 864000 });
+    const stale = await getUserCredentials("u-stale"); // read before A refreshes
+    await getFreshCodexCredentials(stale, "u-stale"); // A refreshes r1 → r2
+    const out = await getFreshCodexCredentials(stale, "u-stale"); // B, later, with r1 in hand
+    expect(called).toHaveBeenCalledTimes(1);
+    expect(out).toMatchObject({ accessToken: "a2", refreshToken: "r2" });
   });
 
   test("a rejected refresh returns null, never the expired token", async () => {
@@ -141,8 +176,10 @@ describe("getFreshCodexCredentials", () => {
   });
 
   test.each([429, 500, 503])("an OpenAI %i keeps the existing set rather than forcing a reconnect", async (status) => {
+    await createUser({ id: `u-${status}` });
+    await setUserCredentials(`u-${status}`, EXPIRED);
     mockRefresh(status, { error: "unavailable" });
-    expect(await getFreshCodexCredentials(EXPIRED, "user")).toEqual({
+    expect(await getFreshCodexCredentials(EXPIRED, `u-${status}`)).toEqual({
       accessToken: "a1",
       refreshToken: "r1",
       expiresAt: EXPIRED.codexOAuthExpiresAt,
@@ -150,13 +187,17 @@ describe("getFreshCodexCredentials", () => {
   });
 
   test("a network failure keeps the existing set", async () => {
+    await createUser({ id: "u-net" });
+    await setUserCredentials("u-net", EXPIRED);
     server.use(http.post(TOKEN_URL, () => HttpResponse.error()));
-    expect((await getFreshCodexCredentials(EXPIRED, "user"))?.refreshToken).toBe("r1");
+    expect((await getFreshCodexCredentials(EXPIRED, "u-net"))?.refreshToken).toBe("r1");
   });
 
   test("near expiry with no refresh token asks for a reconnect", async () => {
+    await createUser({ id: "u-norefresh" });
+    await setUserCredentials("u-norefresh", { ...EXPIRED, codexOAuthRefreshToken: null });
     expect(
-      await getFreshCodexCredentials({ ...EXPIRED, codexOAuthRefreshToken: null }, "user"),
+      await getFreshCodexCredentials({ ...EXPIRED, codexOAuthRefreshToken: null }, "u-norefresh"),
     ).toBeNull();
   });
 

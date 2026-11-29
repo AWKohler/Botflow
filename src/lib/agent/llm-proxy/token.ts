@@ -15,10 +15,12 @@
  *      server-side (platform env key, the user's BYOK key, or a freshly
  *      refreshed OAuth access token), forwards upstream, and streams back —
  *      teeing the response for authoritative usage metering.
- *   4. The NEXT turn's spawn (or the stop route) revokes the token via the
- *      turn registry — NOT the streaming route's `finally`: bridges run
- *      detached and legitimately outlive the route (reattach contract). The
- *      sliding TTL catches abandoned tokens.
+ *   4. The turn's end revokes the token: the bridge's turn-finished notify
+ *      (sent after the agent has exited), or else the NEXT turn's spawn or
+ *      the stop route, via the turn registry — NOT the streaming route's
+ *      `finally`: bridges run detached and legitimately outlive the route
+ *      (reattach contract). The sliding TTL catches abandoned tokens, and
+ *      no token lives longer than MAX_LIFETIME_MS however often it is used.
  *
  * No real credential of any kind enters the sandbox — ChatGPT plans
  * included (the Codex agent's custom provider is this proxy).
@@ -35,6 +37,10 @@ const KEY_PREFIX = "llm-proxy:token:";
 // keeps working indefinitely while abandoned tokens die 30 minutes after
 // their last use.
 const TTL_SECONDS = 60 * 30;
+// Hard cap, so a token copied out of a sandbox can't be kept alive by use
+// (no turn runs anywhere near this long; the bridges' watchdogs end theirs
+// within an hour).
+const MAX_LIFETIME_MS = 6 * 60 * 60 * 1000;
 
 /** Distinctive prefix: greppable in logs, never mistakable for a real key. */
 const TOKEN_PREFIX = "bfap_";
@@ -62,11 +68,13 @@ export interface LlmProxyBinding {
    * Haiku-class background models on the user's own credential.
    */
   modelAllowlist: string[];
+  /** Epoch ms the token was minted (absent on tokens minted before the cap). */
+  issuedAt?: number;
 }
 
 export async function mintLlmProxyToken(binding: LlmProxyBinding): Promise<string> {
   const token = `${TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
-  await redis.setex(`${KEY_PREFIX}${token}`, TTL_SECONDS, JSON.stringify(binding));
+  await redis.setex(`${KEY_PREFIX}${token}`, TTL_SECONDS, JSON.stringify({ ...binding, issuedAt: Date.now() }));
   return token;
 }
 
@@ -76,12 +84,17 @@ export async function resolveLlmProxyToken(
   if (!token || !token.startsWith(TOKEN_PREFIX)) return null;
   const raw = await redis.get<string | LlmProxyBinding>(`${KEY_PREFIX}${token}`);
   if (!raw) return null;
-  if (typeof raw === "object") return raw;
+  let binding: LlmProxyBinding;
   try {
-    return JSON.parse(raw) as LlmProxyBinding;
+    binding = typeof raw === "object" ? raw : (JSON.parse(raw) as LlmProxyBinding);
   } catch {
     return null;
   }
+  if (typeof binding.issuedAt === "number" && Date.now() - binding.issuedAt > MAX_LIFETIME_MS) {
+    await revokeLlmProxyToken(token).catch(() => {});
+    return null;
+  }
+  return binding;
 }
 
 /** Slide the TTL window — called (fire-and-forget) on every proxied request. */

@@ -394,10 +394,28 @@ describe('codex (ChatGPT plan, for the Codex CLI)', () => {
   test('a signed-out ChatGPT account → 401 asking to reconnect, nothing forwarded', async () => {
     await createUser({ id: USER });
     const calls = mockChatGPT();
-    const token = await mintLlmProxyToken(binding({ provider: 'codex', credMode: 'oauth' }));
+    const token = await mintLlmProxyToken(binding({ provider: 'codex', credMode: 'oauth', modelAllowlist: [CODEX_MODEL] }));
     const res = await codexCall(token);
     expect(res.status).toBe(401);
     expect(await res.text()).toMatch(/Reconnect ChatGPT/);
+    expect(calls).toEqual([]);
+  });
+});
+
+describe('codex model allowlist', () => {
+  test("a copied token can't call other models on the plan", async () => {
+    await createUser({ id: USER, privateMetadata: { codexOAuthAccessToken: 'chatgpt-ACCESS', codexOAuthExpiresAt: Date.now() + 3_600_000 } });
+    const calls: unknown[] = [];
+    server.use(http.post('https://chatgpt.com/backend-api/codex/*', () => { calls.push(1); return HttpResponse.json({}); }));
+    const token = await mintLlmProxyToken(binding({ provider: 'codex', credMode: 'oauth', modelId: 'gpt-6-luna', modelAllowlist: ['gpt-6-luna'] }));
+    const res = await proxyCall({
+      token: null,
+      provider: 'codex',
+      path: ['responses'],
+      headers: { authorization: `Bearer ${token}` },
+      body: { model: 'gpt-6.2-sol', stream: true, input: [] },
+    });
+    expect(res.status).toBe(403);
     expect(calls).toEqual([]);
   });
 });

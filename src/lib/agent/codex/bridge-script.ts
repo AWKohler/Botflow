@@ -38,7 +38,7 @@
 import { CHECKPOINT_LIB_SOURCE } from "../checkpoints/script";
 import { STEER_LIB_SOURCE } from "../steer-script";
 
-export const CODEX_SCRIPTS_VERSION = "1";
+export const CODEX_SCRIPTS_VERSION = "2";
 
 export const CODEX_BRIDGE_SOURCE = `#!/usr/bin/env node
 /* eslint-disable */
@@ -105,12 +105,37 @@ let finished = false;
 let server = null;
 let deltaTimer = null;
 const deltas = new Map();
+// Messages sent into the turn: id -> { steer, state: "pending" | "accepted" | "seen" }.
+const steers = new Map();
+// Temporary files to remove on the way out (prompt images).
+const tempFiles = [];
+
+function steerPayload(steer) {
+  return { id: steer.id, text: steer.text, ...(steer.userId ? { userId: steer.userId } : {}) };
+}
+
+/**
+ * Before the turn's last event: every message sent into it is accounted for.
+ * Codex accepted it → it is in the conversation ("steer", if not already
+ * reported); not confirmed, or still waiting in the inbox → handed back
+ * ("steer_unsent"), and the platform queues it as a normal message.
+ */
+function settleSteers() {
+  for (const entry of steers.values()) {
+    if (entry.state === "seen") continue;
+    emit({ type: entry.state === "accepted" ? "steer" : "steer_unsent", ...steerPayload(entry.steer) });
+    entry.state = "seen";
+  }
+  let waiting = [];
+  try { waiting = steerClose(); } catch {}
+  for (const steer of waiting) emit({ type: "steer_unsent", ...steerPayload(steer) });
+}
 
 function fail(message, info) {
   if (stopRequested || finished) return;
   finished = true;
   try { flushDeltas(); } catch {}
-  try { steerClose(); } catch {}
+  try { settleSteers(); } catch {}
   try { emitTurnSummary(); } catch {}
   emit({ type: "error", error: message, ...(info ? { info } : {}) });
   killServer();
@@ -148,6 +173,8 @@ if (!configPath) { emit({ type: "error", error: "BOTFLOW_CONFIG_PATH env var is 
 let config;
 try {
   config = JSON.parse(await readFile(configPath, "utf-8"));
+  // It carries the turn's tokens: nothing else needs it once read.
+  try { unlinkSync(configPath); } catch {}
 } catch (err) {
   emit({ type: "error", error: "Failed to read config file: " + (err && err.message ? err.message : String(err)) });
   process.exit(1);
@@ -285,13 +312,26 @@ function descendantsOf(root) {
   return out;
 }
 
-function killServer() {
-  if (!server || server.killed) return;
-  const doomed = descendantsOf(server.pid);
-  try { process.kill(-server.pid, "SIGKILL"); } catch { try { server.kill("SIGKILL"); } catch {} }
-  for (const pid of doomed) { try { process.kill(pid, "SIGKILL"); } catch {} }
+// Everything ever seen running under Codex. A stop can kill Codex before the
+// bridge (the stop script signals the bridge's children first), and its
+// commands, in their own process groups, are then re-parented away from it;
+// this list still names them.
+const knownDescendants = new Set();
+function noteDescendants() {
+  if (!server || server.killed || !server.pid) return;
+  for (const pid of descendantsOf(server.pid)) knownDescendants.add(pid);
 }
-process.on("exit", killServer);
+
+function killServer() {
+  if (!server) return;
+  if (!server.killed && server.pid) noteDescendants();
+  try { process.kill(-server.pid, "SIGKILL"); } catch { try { server.kill("SIGKILL"); } catch {} }
+  for (const pid of knownDescendants) { try { process.kill(pid, "SIGKILL"); } catch {} }
+}
+process.on("exit", () => {
+  killServer();
+  for (const file of tempFiles) { try { unlinkSync(file); } catch {} }
+});
 
 let stderrTail = "";
 try {
@@ -305,10 +345,15 @@ server = spawn(codexBin, args, {
 });
 server.stderr.on("data", (d) => { stderrTail = (stderrTail + d.toString()).slice(-3000); });
 server.on("error", (err) => fail("Codex failed to start: " + (err && err.message ? err.message : String(err))));
+const descendantPoll = setInterval(noteDescendants, 2000);
+descendantPoll.unref();
 server.on("exit", (code, signal) => {
-  if (!finished && !stopRequested) {
-    fail("Codex exited unexpectedly (" + (signal || code) + "). " + stderrTail.slice(-1200));
-  }
+  const report = () => {
+    if (!finished && !stopRequested) fail("Codex exited unexpectedly (" + (signal || code) + "). " + stderrTail.slice(-1200));
+  };
+  // A stop signals Codex a moment before the bridge: let ours arrive first.
+  if (signal === "SIGTERM") setTimeout(report, 1500);
+  else report();
 });
 
 // ---------------------------------------------------------------------------
@@ -396,8 +441,6 @@ let activeTurnId = null;
 let lastRateLimits = null;
 let sawTurnStarted = false;
 let abortRequested = false;
-const steersInFlight = new Map(); // clientUserMessageId -> steer
-const steersSeen = new Set();
 
 function handleNotification(msg) {
   const method = msg.method;
@@ -420,11 +463,10 @@ function handleNotification(msg) {
     const item = params.item;
     if (item.type === "userMessage") {
       // A steer landing in the transcript.
-      const steer = item.clientId ? steersInFlight.get(item.clientId) : null;
-      if (steer && !steersSeen.has(steer.id)) {
-        steersSeen.add(steer.id);
-        steersInFlight.delete(item.clientId);
-        emit({ type: "steer", id: steer.id, text: steer.text, ...(steer.userId ? { userId: steer.userId } : {}) });
+      const entry = item.clientId ? steers.get(item.clientId) : null;
+      if (entry && entry.state !== "seen") {
+        entry.state = "seen";
+        emit({ type: "steer", ...steerPayload(entry.steer) });
       }
       return;
     }
@@ -498,15 +540,7 @@ function finish(aborted) {
   if (finished || stopRequested) return;
   finished = true;
   flushDeltas();
-  // Accepted steers whose user-message item never showed are still in the
-  // conversation; report them as taken.
-  for (const steer of steersInFlight.values()) {
-    if (steersSeen.has(steer.id)) continue;
-    emit({ type: "steer", id: steer.id, text: steer.text, ...(steer.userId ? { userId: steer.userId } : {}) });
-  }
-  for (const steer of steerClose()) {
-    emit({ type: "steer_unsent", id: steer.id, text: steer.text, ...(steer.userId ? { userId: steer.userId } : {}) });
-  }
+  settleSteers();
   emitTurnSummary();
   emit({ type: "end_turn", ...(aborted ? { aborted: true } : {}) });
   killServer();
@@ -519,11 +553,11 @@ function interrupt() {
 }
 
 process.on("SIGTERM", () => {
-  if (stopRequested) return;
+  if (stopRequested || finished) return;
   stopRequested = true;
   try { interrupt(); } catch {}
   try { flushDeltas(); } catch {}
-  try { steerClose(); } catch {}
+  try { settleSteers(); } catch {}
   try { emitTurnSummary(true); } catch {}
   try { emit({ type: "error", error: "Turn stopped (superseded by a new turn or stopped by the user)." }); } catch {}
   setTimeout(() => { killServer(); process.exit(1); }, 1000);
@@ -589,6 +623,7 @@ if (Array.isArray(images)) {
     try {
       await writeFile(filePath, Buffer.from(img.data, "base64"));
       input.push({ type: "localImage", path: filePath });
+      tempFiles.push(filePath);
     } catch {}
   }
 }
@@ -603,21 +638,27 @@ try {
 
 // Messages sent into the running turn from here on.
 steerOpen((steer) => {
-  if (finished || abortRequested || !activeTurnId) {
-    emit({ type: "steer_unsent", id: steer.id, text: steer.text, ...(steer.userId ? { userId: steer.userId } : {}) });
+  if (finished || stopRequested || abortRequested || !activeTurnId) {
+    emit({ type: "steer_unsent", ...steerPayload(steer) });
     return;
   }
-  steersInFlight.set(steer.id, steer);
+  const entry = { steer, state: "pending" };
+  steers.set(steer.id, entry);
   request("turn/steer", {
     threadId,
     expectedTurnId: activeTurnId,
     clientUserMessageId: steer.id,
     input: [{ type: "text", text: steer.text, text_elements: [] }],
-  }, 15000).catch(() => {
-    if (steersSeen.has(steer.id)) return;
-    steersInFlight.delete(steer.id);
-    emit({ type: "steer_unsent", id: steer.id, text: steer.text, ...(steer.userId ? { userId: steer.userId } : {}) });
-  });
+  }, 15000).then(
+    () => { if (entry.state === "pending") entry.state = "accepted"; },
+    () => {
+      // Refused (the turn was ending, or not steerable): hand it back, unless
+      // the turn's end already did.
+      if (entry.state !== "pending" || finished || stopRequested) return;
+      entry.state = "seen";
+      emit({ type: "steer_unsent", ...steerPayload(steer) });
+    },
+  );
 });
 
 // Accepted but never started: something is wedged.

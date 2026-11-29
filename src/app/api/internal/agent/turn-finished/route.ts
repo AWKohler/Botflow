@@ -26,6 +26,8 @@ import { setOpenCodeSessionId } from "@/lib/agent/opencode/session-store";
 import { setCodexSessionId } from "@/lib/agent/codex/session-store";
 import { enforce, identifierFor } from "@/lib/rate-limit";
 import { notifyTurnEnded } from "@/lib/native/agent-push";
+import { revokeToolToken } from "@/lib/agent/claude-code/tool-token";
+import { revokeLlmProxyToken } from "@/lib/agent/llm-proxy/token";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -133,5 +135,12 @@ export async function POST(req: Request) {
   });
 
   await notified;
+  // The bridge sends this once, after its agent has exited: the turn's
+  // credentials are done. Revoke them now rather than leaving them to the
+  // next turn or the TTL (a copy taken from a shared sandbox stops working).
+  if (record?.turnId === turnId && record.llmProxyToken) {
+    await revokeLlmProxyToken(record.llmProxyToken).catch(() => {});
+  }
+  await revokeToolToken(match[1]).catch(() => {});
   return NextResponse.json({ ok: true, saved: Boolean(message), drain });
 }

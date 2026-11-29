@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { auth } from '@/lib/auth/server';
 import { clearUserCredentials } from '@/lib/user-credentials';
+import { clearRescuedCodexCredentials } from '@/lib/codex-oauth';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -16,6 +17,7 @@ export async function POST() {
       'codexOAuthExpiresAt',
       'codexOAuthAccountId',
     ]);
+    await clearRescuedCodexCredentials(userId);
 
     return NextResponse.json({ ok: true });
   } catch (e) {

@@ -153,3 +153,20 @@ describe("failureFromCodexError", () => {
     expect(f.message).toMatch(/ChatGPT plan/);
   });
 });
+
+describe("install", () => {
+  test("builds aside and renames into a per-version directory, never deleting one in use", async () => {
+    const { buildCodexInstallScript, CODEX_VERSION } = await import("./setup");
+    const script = buildCodexInstallScript({
+      dir: "/h/.botflow/codex",
+      installDir: `/h/.botflow/codex/v-${CODEX_VERSION}-mcp1.29.0`,
+      binPath: `/h/.botflow/codex/v-${CODEX_VERSION}-mcp1.29.0/node_modules/.bin/codex`,
+      codexHome: "/h/.botflow/codex/home",
+    });
+    expect(script).toContain(`@openai/codex@${CODEX_VERSION}`);
+    expect(script).toContain('tmp=/h/.botflow/codex/.install-$$');
+    expect(script).toContain(`mv -T "$tmp" /h/.botflow/codex/v-${CODEX_VERSION}-mcp1.29.0`);
+    // Only its own temporary directory is ever removed.
+    expect(script.match(/rm -rf [^ ]+/g)).toEqual(['rm -rf "$tmp"', 'rm -rf "$tmp"']);
+  });
+});

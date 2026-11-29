@@ -246,6 +246,10 @@ export function createCodexTranslator(writer: UIMessageStreamWriter, options: Tr
       case "item/reasoning/textDelta":
         if (params.itemId && params.delta) textDelta(params.itemId, "reasoning", params.delta);
         return;
+      case "item/reasoning/summaryPartAdded":
+        // A new section of the summary: keep it apart from the last one.
+        if (params.itemId && openText.has(params.itemId)) out.textDelta(params.itemId, "\n\n");
+        return;
       case "item/commandExecution/outputDelta": {
         const id = params.itemId;
         if (!id || !params.delta) return;

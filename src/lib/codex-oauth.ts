@@ -95,18 +95,45 @@ async function refreshCodexOAuthToken(
       ? Date.now() + refreshed.expires_in * 1000 - 5 * 60 * 1000
       : null,
   };
-  try {
-    await setUserCredentials(userId, {
-      codexOAuthAccessToken: fresh.accessToken,
-      codexOAuthRefreshToken: fresh.refreshToken,
-      codexOAuthExpiresAt: fresh.expiresAt,
-    });
-  } catch (e) {
-    // The old pair is already dead. The turn still gets the new one, and the
-    // next turn adopts it from the sandbox (shouldAdoptSandboxCodexAuth).
-    console.error("Codex token refresh could not be persisted:", e);
+  // The old pair is dead from here on: the new one must not be lost. Keep a
+  // short-lived copy first (read before any other refresh), then save it.
+  await redis.setex(rescueKey(userId), RESCUE_TTL_SECONDS, JSON.stringify(fresh)).catch(() => {});
+  let saved = false;
+  for (let attempt = 0; attempt < 3 && !saved; attempt++) {
+    try {
+      await setUserCredentials(userId, {
+        codexOAuthAccessToken: fresh.accessToken,
+        codexOAuthRefreshToken: fresh.refreshToken,
+        codexOAuthExpiresAt: fresh.expiresAt,
+      });
+      saved = true;
+    } catch (e) {
+      console.error(`Codex token refresh could not be persisted (attempt ${attempt + 1}):`, e);
+      if (attempt < 2) await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+    }
   }
+  if (saved) await redis.del(rescueKey(userId)).catch(() => {});
   return { kind: "refreshed", creds: fresh };
+}
+
+/** A refreshed set that could not be saved yet (see refreshCodexOAuthToken). */
+const RESCUE_TTL_SECONDS = 60 * 60;
+const rescueKey = (userId: string) => `codex-rotated:${userId}`;
+
+async function readRescued(userId: string): Promise<FreshCodexCreds | null> {
+  const raw = await redis.get<string | FreshCodexCreds>(rescueKey(userId)).catch(() => null);
+  if (!raw) return null;
+  try {
+    const value = typeof raw === "string" ? (JSON.parse(raw) as FreshCodexCreds) : raw;
+    return value && typeof value.accessToken === "string" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Forget an unsaved rotation (ChatGPT disconnected). */
+export async function clearRescuedCodexCredentials(userId: string): Promise<void> {
+  await redis.del(rescueKey(userId)).catch(() => {});
 }
 
 /** True when the stored token is (nearly) expired and must be refreshed. */
@@ -116,17 +143,16 @@ export function codexNeedsRefresh(expiresAt: number | null, now = Date.now()): b
 }
 
 /**
- * The user's Codex credentials, refreshed proactively when within 5 minutes
- * of expiry. Returns the COMPLETE set to write into the sandbox — never a
- * fresh access token paired with the pre-rotation refresh token.
+ * The user's Codex credentials, refreshed when within 5 minutes of expiry.
+ * Returns the COMPLETE set (access + refresh + expiry), or null only when the
+ * user must reconnect ChatGPT: no credentials, or OpenAI rejected the refresh
+ * token and no newer set exists. An outage returns the existing set.
  *
- * Returns null only when the user must reconnect ChatGPT: no credentials, or
- * OpenAI rejected the refresh token and no newer set is stored. An outage
- * returns the existing set unchanged, because its refresh token is still good
- * and OpenCode refreshes for itself once the token really expires.
- *
- * The proactive refresh matters on the OpenCode path: the set is written into
- * the sandbox at turn start and must survive the whole turn.
+ * The LLM proxy calls this on every Codex request, so refreshes are
+ * serialized per user, and always decided on the credentials as they are
+ * once the lock is held: a refresh token is single-use, and sending one that
+ * was already used makes OpenAI reject it as reuse (which can revoke the
+ * sign-in).
  */
 export async function getFreshCodexCredentials(
   creds: CodexOAuthCreds,
@@ -139,78 +165,78 @@ export async function getFreshCodexCredentials(
     expiresAt: creds.codexOAuthExpiresAt,
   };
   if (!codexNeedsRefresh(creds.codexOAuthExpiresAt)) return current;
-  if (!creds.codexOAuthRefreshToken) return null;
+  const rescued = await readRescued(userId);
+  if (rescued && !codexNeedsRefresh(rescued.expiresAt)) return rescued;
 
-  // One refresh per user at a time. The proxy asks on every request, and two
-  // refreshes with the same (single-use) refresh token make OpenAI reject the
-  // second as reuse, which can revoke the sign-in.
-  return withRefreshLock(userId, async (waited) => {
-    if (waited) {
-      // Someone else may have refreshed while we waited: use their set.
+  const outcome = await withRefreshLock(userId, async () => {
+    // Whatever we were handed may be stale: read again now that we hold the lock.
+    let stored: Awaited<ReturnType<typeof getUserCredentials>>;
+    try {
       await invalidateCredentialsCache(userId);
-      const stored = await getUserCredentials(userId);
-      if (stored.codexOAuthAccessToken && !codexNeedsRefresh(stored.codexOAuthExpiresAt)) {
-        return {
-          accessToken: stored.codexOAuthAccessToken,
-          refreshToken: stored.codexOAuthRefreshToken,
-          expiresAt: stored.codexOAuthExpiresAt,
-        };
-      }
-      if (stored.codexOAuthRefreshToken && stored.codexOAuthRefreshToken !== creds.codexOAuthRefreshToken) {
-        creds = { ...creds, codexOAuthRefreshToken: stored.codexOAuthRefreshToken };
-      }
+      stored = await getUserCredentials(userId);
+    } catch {
+      return current; // can't see the latest: don't refresh blind
     }
-    return refreshLocked(creds, current, userId);
+    if (!stored.codexOAuthAccessToken) return null; // disconnected meanwhile
+    const latest = newestOf(
+      { accessToken: stored.codexOAuthAccessToken, refreshToken: stored.codexOAuthRefreshToken, expiresAt: stored.codexOAuthExpiresAt },
+      await readRescued(userId),
+    );
+    if (!codexNeedsRefresh(latest.expiresAt)) return latest;
+    if (!latest.refreshToken) return null;
+    return refreshLocked(latest, userId);
   });
+  // No refresh without the lock: hand back what we have (it may still work,
+  // and the next request tries again).
+  return outcome === LOCK_TIMEOUT ? current : outcome;
+}
+
+function newestOf(a: FreshCodexCreds, b: FreshCodexCreds | null): FreshCodexCreds {
+  if (!b) return a;
+  return (b.expiresAt ?? 0) > (a.expiresAt ?? 0) ? b : a;
 }
 
 const REFRESH_LOCK_TTL_SECONDS = 30;
+const LOCK_TIMEOUT = Symbol("lock-timeout");
 
 /**
- * Run `fn` holding the user's refresh lock. `waited` tells it another holder
- * came first. Without Redis (local dev) there is no lock, and when the lock
- * can't be had within ~20s the refresh goes ahead anyway: a stuck lock must
- * not stall every turn.
+ * Run `fn` holding the user's refresh lock (longer than a refresh's 15s
+ * timeout plus its save). Without Redis (local dev) there is no lock. When
+ * the lock can't be had within ~20s, gives up with LOCK_TIMEOUT rather than
+ * refreshing unlocked.
  */
-async function withRefreshLock<T>(userId: string, fn: (waited: boolean) => Promise<T>): Promise<T> {
-  if (!REDIS_CONFIGURED) return fn(false);
+async function withRefreshLock<T>(userId: string, fn: () => Promise<T>): Promise<T | typeof LOCK_TIMEOUT> {
+  if (!REDIS_CONFIGURED) return fn();
   const key = `codex-refresh-lock:${userId}`;
   const token = randomUUID();
-  let waited = false;
   const deadline = Date.now() + 20_000;
   for (;;) {
     const got = await redis.set(key, token, { nx: true, ex: REFRESH_LOCK_TTL_SECONDS }).catch(() => null);
     if (got === "OK") break;
-    waited = true;
-    if (Date.now() >= deadline) return fn(true);
+    if (Date.now() >= deadline) return LOCK_TIMEOUT;
     await new Promise((r) => setTimeout(r, 250));
   }
   try {
-    return await fn(waited);
+    return await fn();
   } finally {
     const held = await redis.get<string>(key).catch(() => null);
     if (held === token) await redis.del(key).catch(() => {});
   }
 }
 
-async function refreshLocked(
-  creds: CodexOAuthCreds,
-  current: FreshCodexCreds,
-  userId: string,
-): Promise<FreshCodexCreds | null> {
-  if (!creds.codexOAuthRefreshToken) return null;
-  const outcome = await refreshCodexOAuthToken(creds.codexOAuthRefreshToken, userId);
+/** Refresh `latest` (caller holds the lock and has just read it). */
+async function refreshLocked(latest: FreshCodexCreds, userId: string): Promise<FreshCodexCreds | null> {
+  const outcome = await refreshCodexOAuthToken(latest.refreshToken!, userId);
   if (outcome.kind === "refreshed") return outcome.creds;
-  if (outcome.kind === "transient") return current;
-
-  // Rejected. A concurrent turn (another thread or project) may have just
-  // rotated this same token, which makes the rejection expected: use its set.
+  if (outcome.kind === "transient") return latest;
+  // Rejected: expired, revoked, or (despite the lock) already rotated by a
+  // refresh that didn't go through us. A newer set stored since is still good.
   await invalidateCredentialsCache(userId);
   const stored = await getUserCredentials(userId);
   if (
     stored.codexOAuthAccessToken &&
     stored.codexOAuthRefreshToken &&
-    stored.codexOAuthRefreshToken !== creds.codexOAuthRefreshToken &&
+    stored.codexOAuthRefreshToken !== latest.refreshToken &&
     !codexNeedsRefresh(stored.codexOAuthExpiresAt)
   ) {
     return {

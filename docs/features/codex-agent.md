@@ -37,10 +37,27 @@ real Codex tokens in its `auth.json`, turned off on shared projects — is
 gone; `secureProjectForSharing` still purges any such file left behind.
 
 As with every agent, the bfap_ token itself is readable by anyone who can run
-commands in the sandbox while the turn lives (it sits in the bridge's config
-and environment). It is turn-scoped, revoked by the next turn or Stop,
-rate-limited per user at the proxy, and can only reach the Responses
-endpoints.
+commands in the sandbox while the turn runs (it is in the agent's
+environment; the bridge deletes its config file as soon as it has read it).
+What bounds a copy:
+
+- it is revoked when the turn ends (the bridge's turn-finished notify, sent
+  after Codex has exited), or by the next turn or Stop;
+- no proxy token lives longer than 6 hours, however often it is used;
+- for Codex the model allowlist is enforced (only the turn's model), it can
+  only reach `responses` / `responses/compact`, and it is rate-limited per
+  user.
+
+ChatGPT token refresh happens only in the proxy, one per user at a time,
+always decided on the credentials as stored once the lock is held (a refresh
+token is single-use; resending a used one can revoke the sign-in). A
+refreshed pair is kept in Redis until it has been saved, so a failed save
+doesn't lose it. A dead sign-in is caught before the turn starts
+(`codex_reconnect`).
+
+Old sandboxes may still hold real tokens from the OpenCode path: the first
+Codex turn in one adopts that pair if it is newer than the stored one (in a
+never-shared project, under the sandbox credential lock) and deletes it.
 
 ## Protocol notes (codex-cli 0.172, pinned)
 
@@ -71,6 +88,17 @@ marked experimental, so the version is pinned (`CODEX_VERSION`, override with
 
 Deltas are coalesced per item (at most one event per 60 ms) so the event
 file stays small: every reattach replays it from the start.
+
+Messages sent into the turn are tracked as pending → accepted (Codex
+answered `turn/steer`) → seen (its user-message item arrived). When the turn
+ends, however it ends, an accepted one is reported as taken and anything not
+confirmed goes back to the platform to be queued, so a message can at worst
+run twice, never be lost.
+
+Codex is installed once per sandbox under `~/.botflow/codex/v-<versions>`
+(about 450 MB unpacked), built in a temporary directory and renamed into
+place, so concurrent first turns and upgrades never disturb a running one.
+Baking it into the sandbox image would remove the first-turn install.
 
 The thread's Codex conversation lives under `~/.botflow/codex/home`
 (CODEX_HOME, never a credential), and the Botflow thread → Codex thread id

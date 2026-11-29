@@ -84,6 +84,7 @@ const STRIP_REQUEST_HEADERS = new Set([
 /** Response headers dropped so streaming re-encoding stays consistent
  *  (undici already decompressed the body; the header would lie). */
 const STRIP_RESPONSE_HEADERS = new Set([
+  "set-cookie",
   "content-encoding",
   "content-length",
   "transfer-encoding",
@@ -147,9 +148,12 @@ async function proxy(
 
   if (hasBody) {
     const raw = await req.text();
+    // Codex only ever uses the turn's model (compaction included), so its
+    // allowlist is enforced too: a copied token can't pick other models.
+    const enforceAllowlist = isPlatform || provider === "codex";
     const rewritten = rewriteRequestBody(raw, {
       dialect,
-      enforceModelAllowlist: isPlatform ? binding.modelAllowlist : null,
+      enforceModelAllowlist: enforceAllowlist ? binding.modelAllowlist : null,
       capOutputTokens: isPlatform ? PLATFORM_MAX_OUTPUT_TOKENS : null,
       anthropicMessagesCall: provider === "anthropic" && subpath === "v1/messages",
     });
@@ -168,7 +172,7 @@ async function proxy(
           provider, 403, `Model ${urlModel} is not permitted for this turn`, "invalid_request_error",
         );
       }
-    } else if (!isPlatform && observedModel && !binding.modelAllowlist.includes(observedModel)) {
+    } else if (!enforceAllowlist && observedModel && !binding.modelAllowlist.includes(observedModel)) {
       // Advisory only on personal creds — CC runs background models there.
       console.log(JSON.stringify({
         tag: "llm-proxy", event: "model_off_allowlist_advisory",
@@ -218,7 +222,8 @@ async function proxy(
       return dialectErrorResponse(provider, 401, "Your ChatGPT sign-in has expired. Reconnect ChatGPT in Settings.", "invalid_api_key");
     }
     headers.set("authorization", `Bearer ${fresh.accessToken}`);
-    const accountId = creds.codexOAuthAccountId ?? chatgptAccountId(fresh.accessToken);
+    // The account the token we send belongs to (a stored id could be stale).
+    const accountId = chatgptAccountId(fresh.accessToken) ?? creds.codexOAuthAccountId;
     if (accountId) headers.set("chatgpt-account-id", accountId);
   } else if (binding.credMode === "oauth") {
     // anthropic (the mint path guarantees it); refresh server-side so a
