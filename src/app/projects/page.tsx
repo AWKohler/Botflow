@@ -86,6 +86,7 @@ export default function ProjectsPage() {
   // Bumped to fetch the project list again (e.g. after a workspace change
   // that may have moved projects).
   const [projectsVersion, setProjectsVersion] = useState(0);
+  const projectsLoadedOnce = useRef(false);
 
   // Remembered or linked (?workspace=) selection, applied once the list is
   // first known (later reloads must not undo a tab the user picked).
@@ -190,7 +191,7 @@ export default function ProjectsPage() {
   useEffect(() => {
     let cancelled = false;
     // A refresh after a workspace change keeps the list on screen if it fails.
-    const background = projectsVersion > 0;
+    const background = projectsLoadedOnce.current;
     const fail = (message: string) => {
       if (!background) setLoadError(message);
     };
@@ -203,6 +204,7 @@ export default function ProjectsPage() {
           if (cancelled) return;
           setProjects(data);
           setLoadError(null);
+          projectsLoadedOnce.current = true;
         } else if (res.status === 429 && allowRetry) {
           // Rate-limited — transient by definition, so retry once after the
           // server's Retry-After before showing an error. Return early WITHOUT
