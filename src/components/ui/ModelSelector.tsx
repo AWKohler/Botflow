@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { Check, ChevronDown, Lock } from 'lucide-react';
 import { MODEL_CONFIGS, isModelDisabled, modelDisabledReason, type ModelId } from '@/lib/agent/models';
 import { cn } from '@/lib/utils';
@@ -173,6 +173,40 @@ export function ModelSelector({ value, onChange, providerAccess, userTier = 'fre
     document.addEventListener('mousedown', handler);
     return () => document.removeEventListener('mousedown', handler);
   }, [open, isPhone]);
+
+  // Fit the menu into the space between its trigger and the window edge it
+  // opens toward. Opening up, that edge is the bottom of a sticky/fixed page
+  // header (the landing nav), which otherwise sits over the top of the menu
+  // and hides the first, cheapest models. The list scrolls inside the cap.
+  useLayoutEffect(() => {
+    const el = dropdownRef.current;
+    if (!open || isPhone || !el) return;
+    const margin = 8;
+    const fit = () => {
+      el.style.maxHeight = '';
+      const rect = el.getBoundingClientRect();
+      let room: number;
+      if (openDirection === 'up') {
+        let top = 0;
+        const header = document.querySelector('header');
+        if (header && ['sticky', 'fixed'].includes(getComputedStyle(header).position)) {
+          top = Math.max(0, header.getBoundingClientRect().bottom);
+        }
+        room = rect.bottom - top - margin;
+      } else {
+        room = window.innerHeight - rect.top - margin;
+      }
+      el.style.maxHeight = `${Math.max(160, Math.floor(room))}px`;
+    };
+    fit();
+    window.addEventListener('resize', fit);
+    window.addEventListener('scroll', fit, { passive: true });
+    return () => {
+      window.removeEventListener('resize', fit);
+      window.removeEventListener('scroll', fit);
+      el.style.maxHeight = '';
+    };
+  }, [open, isPhone, openDirection, dropdownRef]);
 
   // Close on Escape (the phone sheet handles its own)
   useEffect(() => {
