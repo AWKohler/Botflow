@@ -189,6 +189,11 @@ export default function ProjectsPage() {
 
   useEffect(() => {
     let cancelled = false;
+    // A refresh after a workspace change keeps the list on screen if it fails.
+    const background = projectsVersion > 0;
+    const fail = (message: string) => {
+      if (!background) setLoadError(message);
+    };
     async function loadProjects(allowRetry: boolean) {
       try {
         const res = await fetch('/api/projects');
@@ -210,15 +215,15 @@ export default function ProjectsPage() {
           setTimeout(() => void loadProjects(false), retryAfter * 1000);
           return;
         } else if (res.status === 429) {
-          setLoadError('Too many requests right now — wait a few seconds and retry.');
+          fail('Too many requests right now — wait a few seconds and retry.');
         } else {
           const body = await res.json().catch(() => ({}));
-          setLoadError(body.error ?? 'Failed to load projects');
+          fail(body.error ?? 'Failed to load projects');
         }
       } catch (error) {
         console.error('Failed to load projects:', error);
         if (cancelled) return;
-        setLoadError('Failed to load projects');
+        fail('Failed to load projects');
       }
       if (!cancelled) setLoading(false);
     }
@@ -627,6 +632,7 @@ export default function ProjectsPage() {
             setManaging(null);
             selectWorkspace(DEFAULT_WORKSPACE_ID);
             void reloadWorkspaces();
+            setProjectsVersion((v) => v + 1);
             if (how === 'left') setProjects((prev) => prev.filter((p) => p.workspaceKey !== managing.id));
             else setProjects((prev) => prev.map((p) => (p.workspaceKey === managing.id ? { ...p, workspaceKey: DEFAULT_WORKSPACE_ID, workspaceId: null } : p)));
           }}

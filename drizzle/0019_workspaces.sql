@@ -1,5 +1,6 @@
 -- Workspaces: named, shareable groups of projects.
--- Additive only; idempotent; safe on a live database and with older code
+-- Additive (plus re-creating its own projects.workspace_id reference);
+-- idempotent; safe on a live database and with older code
 -- still serving (it ignores these columns, and the projects it creates get
 -- workspace_id NULL = the owner's Default workspace, which has no row).
 -- Run with scripts/migrate-workspaces.mjs BEFORE the code that reads them deploys.
@@ -41,8 +42,11 @@ CREATE INDEX IF NOT EXISTS "workspace_members_invited_email_idx" ON "workspace_m
 ALTER TABLE "projects" ADD COLUMN IF NOT EXISTS "workspace_id" uuid;
 -- (Re)create the reference, so a database that got an earlier draft of this
 -- migration (ON DELETE SET NULL) ends up with RESTRICT too.
-ALTER TABLE "projects" DROP CONSTRAINT IF EXISTS "projects_workspace_id_fkey";
-ALTER TABLE "projects" DROP CONSTRAINT IF EXISTS "projects_workspace_id_workspaces_id_fk";
-ALTER TABLE "projects" ADD CONSTRAINT "projects_workspace_id_fkey" FOREIGN KEY ("workspace_id") REFERENCES "workspaces"("id") ON DELETE RESTRICT;
+-- One statement, so there's never a moment without the reference (the
+-- runner commits each statement on its own).
+ALTER TABLE "projects"
+  DROP CONSTRAINT IF EXISTS "projects_workspace_id_fkey",
+  DROP CONSTRAINT IF EXISTS "projects_workspace_id_workspaces_id_fk",
+  ADD CONSTRAINT "projects_workspace_id_fkey" FOREIGN KEY ("workspace_id") REFERENCES "workspaces"("id") ON DELETE RESTRICT;
 ALTER TABLE "projects" ADD COLUMN IF NOT EXISTS "created_by" text;
 CREATE INDEX IF NOT EXISTS "projects_workspace_id_idx" ON "projects" USING btree ("workspace_id");
