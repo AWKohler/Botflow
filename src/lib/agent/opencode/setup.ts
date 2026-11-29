@@ -99,7 +99,10 @@ function installMarkerToken(): string {
  * Install opencode + the MCP SDK locally in ~/.botflow/opencode (no sudo).
  * Idempotent: marker + binary + module-dir checks gate the slow path.
  */
-export async function ensureOpenCodeInstalled(projectId: string): Promise<
+export async function ensureOpenCodeInstalled(
+  projectId: string,
+  opts?: { /** Called when a real install starts (the slow path). */ onInstalling?: () => void | Promise<void> },
+): Promise<
   { ok: true } | { ok: false; error: string }
 > {
   const sandbox = await getOrCreatePersistentSandbox(projectId);
@@ -116,6 +119,7 @@ export async function ensureOpenCodeInstalled(projectId: string): Promise<
   if ((await check.stdout()).trim() === "OK") {
     return { ok: true };
   }
+  await opts?.onInstalling?.();
 
   // Slow path. Clean node_modules + lockfile first so a re-install genuinely
   // pulls the pinned versions (npm install on an existing tree doesn't

@@ -10,7 +10,10 @@
  * helper knows to rewrite it on the next agent turn.
  */
 
-export const BRIDGE_SCRIPT_VERSION = "40";
+import { CHECKPOINT_LIB_SOURCE } from "../checkpoints/script";
+import { STEER_LIB_SOURCE } from "../steer-script";
+
+export const BRIDGE_SCRIPT_VERSION = "41";
 
 export const BRIDGE_SCRIPT_SOURCE = `#!/usr/bin/env node
 /* eslint-disable */
@@ -35,12 +38,17 @@ export const BRIDGE_SCRIPT_SOURCE = `#!/usr/bin/env node
  *     cwd?: string,
  *     appendSystemPrompt?: string,
  *     customTools?: string[],         // names of MCP tools to enable
+ *     turnId?: string,                // names this turn's checkpoints
+ *     resumeSessionAt?: string,       // resume the session at this entry (after a rewind)
+ *     context?: { provider, billing },// who pays; decides failure wording
+ *     checkpoints?: boolean,          // false turns workspace snapshots off
  *   }
  *
- * When images is present we drive query() in streaming-input mode (an async
- * iterable of one user message carrying [text?, ...image blocks]) instead of a
- * plain string prompt — a string can't carry images. The generator yields once
- * and completes, so the SDK runs a single turn just like string mode.
+ * query() always runs in streaming-input mode: the prompt is an async
+ * iterable that yields the user's message first and then any message the
+ * user sends INTO the running turn (a "steer", see the steering inbox
+ * below). The bridge ends the input, and the turn, once a result arrives
+ * with no steer still waiting to be read.
  *
  * Env vars (set by the host):
  *   BOTFLOW_CONFIG_PATH   — path to the config JSON file (required)
@@ -53,11 +61,18 @@ export const BRIDGE_SCRIPT_SOURCE = `#!/usr/bin/env node
  *                           turn after its streaming route dies (maxDuration)
  *   BOTFLOW_PID_FILE      — where to write our pid so the host can kill or
  *                           liveness-probe this bridge across requests
+ *   BOTFLOW_STEER_DIR     — directory the host drops steer messages into
  *
  * stdout NDJSON events:
  *   { type: "ready" }
  *   { type: "session_started", sessionId }
- *   { type: "sdk_message", message }
+ *   { type: "context", provider, billing }
+ *   { type: "sdk_message", message }         — every SDK message except stream events
+ *   { type: "text_delta", messageId, index, kind, delta }  — streamed text, batched
+ *   { type: "tool_start", id, name }         — a tool call whose input is still streaming
+ *   { type: "steer", id, text, userId }      — the agent took a steer
+ *   { type: "steer_unsent", id, text, userId } — a steer that arrived too late
+ *   { type: "turn_summary", turnId, checkpoint, files, sessionHead }
  *   { type: "usage", tokens, breakdown }     — real token counts from the SDK
  *   { type: "compact_boundary", trigger, preTokens }   — auto/manual compaction
  *   { type: "compacting" }                   — status message: SDK is compacting
@@ -69,7 +84,10 @@ import { query, createSdkMcpServer, tool } from "@anthropic-ai/claude-agent-sdk"
 import { readFile } from "node:fs/promises";
 import { appendFileSync, writeFileSync, mkdirSync, unlinkSync } from "node:fs";
 import { dirname } from "node:path";
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
+${CHECKPOINT_LIB_SOURCE}
+${STEER_LIB_SOURCE}
 
 // Tee every event to BOTFLOW_EVENT_FILE (in addition to stdout). The file is
 // what lets the host re-attach to this turn after the original streaming
@@ -178,13 +196,28 @@ async function notifyTurnFinished() {
 // editing files immediately.
 let activeQuery = null;
 
+// Set by main() once the turn has a checkpoint: writes the turn's summary
+// (changed files, whether it can be undone). Every way out calls it BEFORE
+// the terminal event, because readers stop at that event.
+let emitTurnSummary = function () {};
+
+// Set once the bridge has been told to stop. The stop handler writes the
+// turn's ending itself; the main loop, which the interrupt also ends, must
+// not write a second one after it.
+let stopping = false;
+
 process.on("SIGTERM", () => {
-  try { emit({ type: "error", error: "Turn stopped (superseded by a new turn or stopped by the user)." }); } catch {}
+  if (stopping) return;
+  stopping = true;
+  // Stop the agent first so the snapshot below is of files at rest.
   try {
     if (activeQuery && typeof activeQuery.interrupt === "function") {
       activeQuery.interrupt();
     }
   } catch {}
+  try { steerClose(); } catch {}
+  try { emitTurnSummary(true); } catch {}
+  try { emit({ type: "error", error: "Turn stopped (superseded by a new turn or stopped by the user)." }); } catch {}
   // Give the interrupt a moment to reach the subprocess, then exit regardless.
   setTimeout(() => process.exit(1), 1500);
   notifyTurnFinished();
@@ -1111,13 +1144,62 @@ async function main() {
 
   emit({ type: "ready" });
 
-  const { prompt, images, sessionId, model, effort, cwd, appendSystemPrompt, customTools, oauthProviderIds } = config;
+  const {
+    prompt, images, sessionId, resumeSessionAt, model, effort, cwd, appendSystemPrompt,
+    customTools, oauthProviderIds, turnId, context, checkpoints,
+  } = config;
+
+  emit({ type: "context", ...(context && typeof context === "object" ? context : {}), ...(cwd ? { cwd } : {}) });
+
+  // -------------------------------------------------------------------------
+  // Checkpoint: record the workspace before the agent touches it. The turn's
+  // summary (written on every way out) compares it with the state at the end.
+  // -------------------------------------------------------------------------
+  let checkpointBefore = null;
+  if (turnId && checkpoints !== false) {
+    ckptPrune();
+    checkpointBefore = ckptSnapshot("turn/" + turnId + "/pre");
+  }
+  // The session's last entry on the main thread: where a later rewind to the
+  // END of this turn resumes from.
+  let sessionHead = null;
+  let summaryDone = false;
+  // "hurry" is set when the bridge is being stopped: the host waits only a
+  // few seconds for us, so the closing snapshot gets two of them.
+  emitTurnSummary = function (hurry) {
+    if (summaryDone || !turnId) return;
+    summaryDone = true;
+    let files = [];
+    let truncated = false;
+    let filesKnown = false;
+    if (checkpointBefore) {
+      const after = ckptSnapshot("turn/" + turnId + "/post", hurry ? 2000 : 0);
+      if (after) {
+        const diff = ckptChangedFiles(checkpointBefore, after);
+        if (!diff.failed) {
+          files = diff.files;
+          truncated = diff.truncated;
+          filesKnown = true;
+        }
+      }
+    }
+    emit({
+      type: "turn_summary",
+      turnId,
+      // Undo needs only the snapshot from before the turn.
+      checkpoint: Boolean(checkpointBefore),
+      files,
+      ...(truncated ? { truncated: true } : {}),
+      // The turn can be undone, but what it changed could not be listed.
+      ...(checkpointBefore && !filesKnown ? { filesUnknown: true } : {}),
+      ...(sessionHead ? { sessionHead } : {}),
+    });
+  };
 
   const tools = buildCustomTools(customTools, oauthProviderIds);
   const mcpServer = tools.length > 0 ? createSdkMcpServer({ name: "botflow", tools }) : null;
 
-  const options = {
-    ...(sessionId ? { resume: sessionId } : {}),
+  const baseOptions = {
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
     ...(cwd ? { cwd } : {}),
@@ -1172,24 +1254,20 @@ async function main() {
       return { behavior: "allow", updatedInput: toolInput };
     },
     env: { ...process.env },
-    includePartialMessages: false,
+    // Stream events as the model writes: text shows up token by token, and a
+    // tool call shows up while its input is still being written.
+    includePartialMessages: true,
   };
 
-  // Build the prompt for query(). With no images we pass the plain string
-  // (single-shot "print" mode). With images we MUST use streaming-input mode:
-  // a string prompt can't carry image blocks. We yield exactly one user message
-  // whose content is [text?, ...image blocks], then let the generator complete
-  // — the SDK runs one turn and the async iterator ends after the result
-  // message, same as string mode.
-  let queryPrompt = prompt;
-  if (Array.isArray(images) && images.length > 0) {
-    const content = [];
-    if (typeof prompt === "string" && prompt.length > 0) {
-      content.push({ type: "text", text: prompt });
-    }
+  // The user's message: text, plus any images as base64 blocks.
+  const promptContent = [];
+  if (typeof prompt === "string" && prompt.length > 0) {
+    promptContent.push({ type: "text", text: prompt });
+  }
+  if (Array.isArray(images)) {
     for (const img of images) {
       if (img && typeof img.data === "string" && img.data.length > 0) {
-        content.push({
+        promptContent.push({
           type: "image",
           source: {
             type: "base64",
@@ -1199,16 +1277,63 @@ async function main() {
         });
       }
     }
-    if (content.length > 0) {
-      queryPrompt = (async function* () {
+  }
+  if (promptContent.length === 0) {
+    emit({ type: "error", error: "Nothing to prompt with (no text or images)" });
+    await notifyTurnFinished();
+    process.exit(1);
+  }
+  const onlyText = promptContent.length === 1 && promptContent[0].type === "text";
+
+  // -------------------------------------------------------------------------
+  // Steering: messages sent into the running turn. Each is yielded to the
+  // SDK as a user message with priority "next" (read at the agent's next
+  // step; "now" would cancel the tool calls in flight). The CLI echoes the
+  // message's uuid on the reply that consumed it, which is how we know a
+  // steer was read.
+  // -------------------------------------------------------------------------
+  const waitingSteers = new Map(); // uuid → { id, text, userId }: sent, not yet read
+  const unsentSteers = [];         // arrived after input closed
+  let inbox = [];
+  let wakeInput = null;
+  let inputClosed = false;
+
+  function closeInput() {
+    inputClosed = true;
+    if (wakeInput) { const wake = wakeInput; wakeInput = null; wake(); }
+  }
+
+  async function* promptStream() {
+    yield {
+      type: "user",
+      message: { role: "user", content: onlyText ? promptContent[0].text : promptContent },
+      parent_tool_use_id: null,
+      uuid: randomUUID(),
+    };
+    while (!inputClosed) {
+      if (inbox.length === 0) {
+        await new Promise((resolve) => { wakeInput = resolve; });
+      }
+      while (inbox.length > 0) {
+        const steer = inbox.shift();
         yield {
           type: "user",
-          message: { role: "user", content: content },
+          message: { role: "user", content: steer.text },
           parent_tool_use_id: null,
+          priority: "next",
+          uuid: steer.uuid,
         };
-      })();
+      }
     }
   }
+
+  steerOpen((message) => {
+    if (inputClosed) { unsentSteers.push(message); return; }
+    const uuid = randomUUID();
+    waitingSteers.set(uuid, message);
+    inbox.push({ uuid, text: message.text });
+    if (wakeInput) { const wake = wakeInput; wakeInput = null; wake(); }
+  });
 
   let lastSessionId = null;
 
@@ -1242,13 +1367,110 @@ async function main() {
     };
   }
 
-  try {
-    activeQuery = query({ prompt: queryPrompt, options });
+  // ---------------------------------------------------------------------------
+  // Streamed text. The SDK reports every token; writing each one to the event
+  // file would make it enormous, so deltas are batched per content block and
+  // written at most every 60ms. Everything pending is flushed before any other
+  // event, which keeps the file in the order things happened.
+  // ---------------------------------------------------------------------------
+  const pendingText = new Map(); // "messageId:index" → { messageId, index, kind, text }
+  let flushTimer = null;
+  let streamMessageId = null;
+
+  function flushText() {
+    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+    for (const entry of pendingText.values()) {
+      emit({ type: "text_delta", messageId: entry.messageId, index: entry.index, kind: entry.kind, delta: entry.text });
+    }
+    pendingText.clear();
+  }
+
+  function appendText(index, kind, text) {
+    const key = streamMessageId + ":" + index;
+    const entry = pendingText.get(key);
+    if (entry) entry.text += text;
+    else pendingText.set(key, { messageId: streamMessageId, index, kind, text });
+    if (!flushTimer) flushTimer = setTimeout(flushText, 60);
+  }
+
+  function handleStreamEvent(message) {
+    // A subagent's inner stream stays inside it; its steps come from its
+    // complete messages.
+    if (message.parent_tool_use_id) return;
+    const ev = message.event;
+    if (!ev) return;
+    if (ev.type === "message_start") {
+      flushText();
+      streamMessageId = (ev.message && ev.message.id) || null;
+    } else if (ev.type === "content_block_start" && ev.content_block) {
+      if (ev.content_block.type === "tool_use" && ev.content_block.id) {
+        flushText();
+        emit({ type: "tool_start", id: ev.content_block.id, name: ev.content_block.name });
+      }
+    } else if (ev.type === "content_block_delta" && ev.delta && streamMessageId) {
+      if (ev.delta.type === "text_delta" && ev.delta.text) appendText(ev.index, "text", ev.delta.text);
+      else if (ev.delta.type === "thinking_delta" && ev.delta.thinking) appendText(ev.index, "thinking", ev.delta.thinking);
+    }
+  }
+
+  // When the agent reads a steer. The CLI says so directly: a
+  // command_lifecycle message for the steer's uuid moves from "queued" to
+  // "started" at the step where the agent picks it up. A reply also names the
+  // user messages it consumed, which covers a CLI that sends no lifecycle.
+  function noteConsumed(message) {
+    if (waitingSteers.size === 0) return;
+    const ids = message.type === "command_lifecycle"
+      ? (message.state === "started" || message.state === "completed" ? [message.command_uuid] : [])
+      : Array.isArray(message.user_message_uuids)
+        ? message.user_message_uuids
+        : (message.user_message_uuid ? [message.user_message_uuid] : []);
+    for (const id of ids) {
+      const steer = waitingSteers.get(id);
+      if (!steer) continue;
+      waitingSteers.delete(id);
+      flushText();
+      emit({ type: "steer", id: steer.id, text: steer.text, ...(steer.userId ? { userId: steer.userId } : {}) });
+    }
+  }
+
+  // The session to resume could not be loaded (the sandbox was rebuilt, or a
+  // rewind named an entry the session no longer has). The prompt already
+  // carries the conversation so far as text, so a fresh session can go on.
+  function isResumeFailure(text) {
+    return /no conversation found|session .*not found|resume rejected|no message found|could not (resume|find)|--resume/i.test(String(text || ""));
+  }
+
+  async function runQuery(options, mayRetryFresh) {
+    let sawOutput = false;
+    let waitTimer = null;
+    activeQuery = query({ prompt: promptStream(), options });
     for await (const message of activeQuery) {
+      if (waitTimer) { clearTimeout(waitTimer); waitTimer = null; }
       if (message && message.session_id && message.session_id !== lastSessionId) {
         lastSessionId = message.session_id;
         emit({ type: "session_started", sessionId: message.session_id });
       }
+      if (message && message.type === "stream_event") {
+        sawOutput = true;
+        noteConsumed(message);
+        handleStreamEvent(message);
+        continue;
+      }
+      flushText();
+      noteConsumed(message);
+
+      if (message && message.type === "result") {
+        const failed = message.is_error === true || message.subtype !== "success";
+        const text = message.result || (Array.isArray(message.errors) ? message.errors.join(" ") : "");
+        if (failed && mayRetryFresh && !sawOutput && isResumeFailure(text)) {
+          return { retryFresh: true };
+        }
+      }
+      if (message && (message.type === "assistant" || message.type === "user")) {
+        sawOutput = true;
+        if (!message.parent_tool_use_id && message.uuid && !message.isReplay) sessionHead = message.uuid;
+      }
+
       emit({ type: "sdk_message", message });
 
       // Pull real token usage out of assistant/result messages so the UI can
@@ -1274,7 +1496,45 @@ async function main() {
       } else if (message && message.type === "system" && message.subtype === "status" && message.status === "compacting") {
         emit({ type: "compacting" });
       }
+
+      if (message && message.type === "result") {
+        // The turn is over unless a steer is still waiting: the CLI runs an
+        // unread steer as the next turn, and that reply belongs here too. If
+        // nothing starts within twenty seconds, stop waiting.
+        if (waitingSteers.size === 0) break;
+        waitTimer = setTimeout(closeInput, 20000);
+      }
     }
+    if (waitTimer) clearTimeout(waitTimer);
+    flushText();
+    return { retryFresh: false };
+  }
+
+  try {
+    const resumeOptions = sessionId
+      ? { resume: sessionId, ...(resumeSessionAt ? { resumeSessionAt } : {}) }
+      : {};
+    let outcome;
+    try {
+      outcome = await runQuery({ ...baseOptions, ...resumeOptions }, Boolean(sessionId));
+    } catch (err) {
+      // Some resume failures end the process instead of returning a result.
+      if (sessionId && !sessionHead && isResumeFailure(err && err.message)) outcome = { retryFresh: true };
+      else throw err;
+    }
+    if (outcome.retryFresh) {
+      lastSessionId = null;
+      outcome = await runQuery(baseOptions, false);
+    }
+
+    if (stopping) return; // the stop handler is finishing the turn
+
+    // Steers that were never read go back to the host, which queues them.
+    closeInput();
+    for (const steer of [...waitingSteers.values(), ...unsentSteers, ...steerClose()]) {
+      emit({ type: "steer_unsent", id: steer.id, text: steer.text, ...(steer.userId ? { userId: steer.userId } : {}) });
+    }
+    emitTurnSummary();
     emit({ type: "end_turn" });
     await notifyTurnFinished();
     process.exit(0);
@@ -1282,13 +1542,15 @@ async function main() {
     // Include the constructor name and a trimmed stack so a minified or
     // cryptic message (e.g. "Q.connect is not a function") still tells us
     // which library/file threw. Falls back to plain message if the error
-    // lacks structure. NB: this code runs inside the SANDBOX as plain JS,
-    // not in the TS template — every \${...} here is escaped because the
-    // bridge file is itself a TS template literal.
+    // lacks structure.
+    if (stopping) return; // an interrupted query can throw; the stop handler reports the end
     const name = (err && err.constructor && err.constructor.name) || "Error";
     const message = (err && err.message) || String(err);
     const stack = (err && err.stack) ? String(err.stack).split("\\n").slice(0, 6).join("\\n") : "";
-    const summary = stack ? \`\${name}: \${message}\\n\${stack}\` : \`\${name}: \${message}\`;
+    const summary = stack ? name + ": " + message + "\\n" + stack : name + ": " + message;
+    try { flushText(); } catch {}
+    try { steerClose(); } catch {}
+    try { emitTurnSummary(); } catch {}
     emit({ type: "error", error: summary });
     await notifyTurnFinished();
     process.exit(1);

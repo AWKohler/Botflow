@@ -6,6 +6,7 @@ import { COMPACT_QUERY, useMediaQuery } from '@/components/ui/use-media-query';
 import { formatToolName } from '@/lib/agent/tool-labels';
 import type { ToolCallData } from '@/lib/agent/ui-types';
 import { ChevronDown, ChevronRight, Loader2, Check } from 'lucide-react';
+import { DiffView } from './timeline/WorkRow';
 
 type Props = {
   actions: ToolCallData[];
@@ -215,7 +216,11 @@ function LiveActionStep({ action, isLast }: { action: ToolCallData; isLast: bool
         {open && (
           <div className="mt-1.5">
             {isEdit ? (
-              <FileChange before={action.fileChange!.before} after={action.fileChange!.after} />
+              action.fileChange!.diff ? (
+                <DiffView diff={action.fileChange!.diff} />
+              ) : (
+                <div className="text-[11px] text-subtle">No line changes recorded.</div>
+              )
             ) : (
               <>
                 {summary.command && (
@@ -230,21 +235,6 @@ function LiveActionStep({ action, isLast }: { action: ToolCallData; isLast: bool
             )}
           </div>
         )}
-      </div>
-    </div>
-  );
-}
-
-function FileChange({ before, after }: { before: string; after: string }) {
-  return (
-    <div className="grid grid-cols-2 gap-2">
-      <div>
-        <div className="text-[11px] mb-1 text-muted">Before</div>
-        <pre className="text-[11px] overflow-auto bg-soft p-1.5 rounded border border-border whitespace-pre max-h-24">{before}</pre>
-      </div>
-      <div>
-        <div className="text-[11px] mb-1 text-muted">After</div>
-        <pre className="text-[11px] overflow-auto bg-soft p-1.5 rounded border border-border whitespace-pre max-h-24">{after}</pre>
       </div>
     </div>
   );

@@ -12,6 +12,7 @@ import { auth } from '@/lib/auth/server';
 import { requireProjectAccess } from '@/lib/project-access';
 import { createThread, getThread, listThreadSummaries, threadModel } from '@/lib/agent/threads';
 import { listQueue } from '@/lib/agent/thread-queue';
+import { getUndoRecord } from '@/lib/agent/checkpoints/undo-store';
 import { getProjectPeople, notePresence, threadViewers } from '@/lib/agent/thread-presence';
 import { isAcceptedModelInput, isModelDisabled, resolveModelId } from '@/lib/agent/models';
 
@@ -27,13 +28,18 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
     const requestedViewing = req.nextUrl.searchParams.get('viewing');
     const viewing = requestedViewing && (await getThread(id, requestedViewing)) ? requestedViewing : null;
     await notePresence(id, userId, viewing);
-    const [threads, viewers, people, queue] = await Promise.all([
+    const [threads, viewers, people, queue, undoRecord] = await Promise.all([
       listThreadSummaries(access.project, userId),
       threadViewers(id),
       getProjectPeople(access.project),
       viewing ? listQueue(viewing) : Promise.resolve([]),
+      viewing ? getUndoRecord(viewing).catch(() => null) : Promise.resolve(null),
     ]);
-    return NextResponse.json({ threads, viewers, people, me: userId, queue });
+    // A rewind of the viewed thread that can still be redone (every member sees it).
+    const undo = undoRecord
+      ? { undoId: undoRecord.undoId, userId: undoRecord.userId, at: undoRecord.at, promptText: undoRecord.promptText.slice(0, 200) }
+      : null;
+    return NextResponse.json({ threads, viewers, people, me: userId, queue, undo });
   } catch (err) {
     console.error('GET /api/projects/[id]/threads failed:', err);
     return NextResponse.json({ error: 'Failed to load threads' }, { status: 500 });
@@ -65,6 +71,8 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         updatedAt: thread.updatedAt.toISOString(),
         lastTurnEndedAt: null,
         liveTurnId: null,
+        liveBackend: null,
+        liveTurnUserId: null,
         queued: 0,
       },
     });

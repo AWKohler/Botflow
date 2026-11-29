@@ -31,6 +31,19 @@ export const ATTENTION_DOT_CLASS: Record<ThreadAttention, string> = {
 };
 
 const POLL_MS = 4000;
+/** While something is about to change (a message was just sent or queued,
+ *  a turn was stopped or undone), poll faster so the panel follows it within
+ *  a second or two instead of up to four. */
+const FAST_POLL_MS = 1200;
+const FAST_POLL_FOR_MS = 20_000;
+
+/** A rewind of the viewed thread that can still be redone. */
+export interface ThreadUndo {
+  undoId: string;
+  userId: string;
+  at: number;
+  promptText: string;
+}
 
 /** Most urgent state among `threads`: blocked on the user > failed > unread > running. */
 export function threadAttention(threads: ThreadSummary[]): ThreadAttention | null {
@@ -58,6 +71,8 @@ interface ThreadsPoll {
   me: string;
   /** The viewed thread's waiting messages. */
   queue: QueueItemSummary[];
+  /** The viewed thread's pending undo, if it can still be redone. */
+  undo?: ThreadUndo | null;
 }
 
 /** Thread list + live status, presence, and the viewed thread's queue —
@@ -68,7 +83,11 @@ export function useThreads(projectId: string, viewing: string | null) {
   const [people, setPeople] = useState<Record<string, ThreadPerson>>({});
   const [me, setMe] = useState<string | null>(null);
   const [queue, setQueue] = useState<QueueItemSummary[]>([]);
+  const [undo, setUndo] = useState<ThreadUndo | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Until this time the poll runs fast (something is about to change).
+  const fastUntilRef = useRef(0);
+  const queueLengthRef = useRef(0);
   const base = `/api/projects/${encodeURIComponent(projectId)}/threads`;
   const viewingRef = useRef(viewing);
   viewingRef.current = viewing;
@@ -84,7 +103,11 @@ export function useThreads(projectId: string, viewing: string | null) {
       setPeople(data.people ?? {});
       setMe(data.me ?? null);
       // A response for a thread we've since left must not show its queue.
-      if (viewingRef.current === v) setQueue(data.queue ?? []);
+      if (viewingRef.current === v) {
+        setQueue(data.queue ?? []);
+        queueLengthRef.current = (data.queue ?? []).filter((q) => !q.notBefore).length;
+        setUndo(data.undo ?? null);
+      }
       setError(null);
       return data.threads;
     } catch (err) {
@@ -98,13 +121,24 @@ export function useThreads(projectId: string, viewing: string | null) {
   // must not keep anything awake. Refresh immediately on becoming visible.
   useEffect(() => {
     void refresh();
-    let timer: ReturnType<typeof setInterval> | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let running = false;
+    const schedule = () => {
+      // Fast while a change is expected or a message is waiting to start.
+      const fast = Date.now() < fastUntilRef.current || queueLengthRef.current > 0;
+      timer = setTimeout(async () => {
+        await refresh();
+        if (running) schedule();
+      }, fast ? FAST_POLL_MS : POLL_MS);
+    };
     const start = () => {
-      if (timer) return;
-      timer = setInterval(() => void refresh(), POLL_MS);
+      if (running) return;
+      running = true;
+      schedule();
     };
     const stop = () => {
-      if (timer) clearInterval(timer);
+      running = false;
+      if (timer) clearTimeout(timer);
       timer = null;
     };
     const onVisibility = () => {
@@ -126,8 +160,17 @@ export function useThreads(projectId: string, viewing: string | null) {
   // Switching threads: drop the old queue and fetch the new thread's state now.
   useEffect(() => {
     setQueue([]);
+    setUndo(null);
+    queueLengthRef.current = 0;
     if (viewing) void refresh();
   }, [viewing, refresh]);
+
+  /** Refresh now and keep polling fast for a while: the caller just did
+   *  something (sent, queued, stopped, undid) whose effect is about to show. */
+  const refreshSoon = useCallback(() => {
+    fastUntilRef.current = Date.now() + FAST_POLL_FOR_MS;
+    return refresh();
+  }, [refresh]);
 
   const create = useCallback(
     async (model?: ModelId): Promise<ThreadSummary | null> => {
@@ -170,7 +213,7 @@ export function useThreads(projectId: string, viewing: string | null) {
     [base],
   );
 
-  return { threads, viewers, people, me, queue, error, refresh, create, update, remove };
+  return { threads, viewers, people, me, queue, undo, error, refresh, refreshSoon, create, update, remove };
 }
 
 // ============================================================================

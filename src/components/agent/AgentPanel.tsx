@@ -1,25 +1,33 @@
 'use client';
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useChat } from '@ai-sdk/react';
 import { DefaultChatTransport, isToolUIPart, getToolName, type UIMessage } from 'ai';
-import { Markdown } from '@/components/ui/markdown';
-import { ChevronDown, ChevronRight, ArrowUp, X as IconX, Settings2, Square, AlertCircle, RotateCcw, Loader2, ListPlus, Check, ImagePlus, Smartphone, PanelLeft, ChevronLeft, SquarePen, MoreHorizontal, Trash2 } from 'lucide-react';
-import Link from 'next/link';
+import { ArrowUp, Square, Loader2, ListPlus, ImagePlus, Smartphone, Zap } from 'lucide-react';
 import { SettingsModal } from '@/components/settings/SettingsModal';
-import { Menu, MenuItem, MenuSeparator } from '@/components/ui/menu';
 import { cn } from '@/lib/utils';
 import { LiveActions } from '@/components/agent/LiveActions';
 import { useToast } from '@/components/ui/toast';
 import type { ToolCallData } from '@/lib/agent/ui-types';
-import { MODEL_CONFIGS, DEFAULT_MODEL_ID, modelSupportsImages, resolveModelId, effectiveContextTokens, type ModelId } from '@/lib/agent/models';
+import { MODEL_CONFIGS, DEFAULT_MODEL_ID, PROVIDER_DISPLAY_NAME, modelSupportsImages, resolveModelId, effectiveContextTokens, type ModelId } from '@/lib/agent/models';
 import { ModelSelector } from '@/components/ui/ModelSelector';
-import { useClampToViewport } from '@/components/ui/use-clamp-to-viewport';
-import { formatToolName } from '@/lib/agent/tool-labels';
 import { LimitModal, parseLimitPayload, type LimitReachedPayload } from '@/components/ui/LimitModal';
-import { isProviderOutage, providerOutageMessage, type AgentErrorType } from '@/lib/agent/errors';
-import { processImageForUpload } from '@/lib/image-processing';
+import { failureFromText, type AgentFailure } from '@/lib/agent/failures';
+import { capabilitiesFor } from '@/lib/agent/capabilities';
+import {
+  FAILURE_PART,
+  PROGRESS_PART,
+  STATUS_PART,
+  STEER_PART,
+  WORK_PART,
+  type AgentStatus,
+  type FailurePartData,
+  type ProgressPartData,
+  type StartupPhase,
+  type SteerPartData,
+  type WorkPartData,
+} from '@/lib/agent/stream-parts';
 import { ImageLightbox } from '@/components/ui/ImageLightbox';
 import { isSandboxPlatform } from '@/lib/project-platform';
 import type { ProjectPlatform } from '@/lib/project-platform';
@@ -30,11 +38,7 @@ import {
 import { deriveAgentBackend, describeDerivation } from '@/lib/agent/derive-backend';
 import { BackendChip, BackendGlyphInfo } from './BackendBadge';
 import { PROJECT_SHARING_CHANGED_EVENT, notifyProjectSharingChanged } from '@/lib/sharing-events';
-import { ThinkingBlock } from './ThinkingBlock';
-import { QuestionPrompt, type QuestionConfig, type QuestionAnswerPayload } from './QuestionPrompt';
 import {
-  ATTENTION_DOT_CLASS,
-  PeopleChips,
   ThreadsSheet,
   isBlankThread,
   threadAttention,
@@ -43,9 +47,19 @@ import {
   type QueueItemSummary,
   type ThreadAttention,
   type ThreadPerson,
+  type ThreadUndo,
 } from './ThreadsSheet';
-import type { SubagentStep } from '@/lib/agent/claude-code/translator';
 import { transcriptHasUnfinishedTail } from '@/lib/agent/transcript-tail';
+import { ThreadHeader } from './ThreadHeader';
+import { Banner, BannerAction } from './banners/Banner';
+import { FailureBanner } from './banners/FailureBanner';
+import { ImageStrip } from './composer/ImageStrip';
+import { QueueList, type PendingSteer } from './composer/QueueList';
+import { UsageFooter, formatTokenCount } from './composer/UsageFooter';
+import { useImageAttachments } from './hooks/useImageAttachments';
+import { useProviderCreds } from './hooks/useProviderCreds';
+import { MessageTimeline } from './timeline/MessageTimeline';
+import { StatusLine } from './timeline/StatusLine';
 
 type Props = { className?: string; projectId: string; initialPrompt?: string; platform?: ProjectPlatform };
 
@@ -65,6 +79,11 @@ type ThreadPanelProps = Props & {
   onThreadChanged: () => void;
   /** The thread's live turn (any member's), from the status poll. */
   liveTurnId: string | null;
+  /** Which agent is running the live turn, and who started it. */
+  liveBackend: AgentBackend | null;
+  liveTurnUserId: string | null;
+  /** A rewind of this thread that can still be redone. */
+  undo: ThreadUndo | null;
   /** When the thread's last turn ended, from the status poll. */
   lastTurnEndedAt: string | null;
   /** Messages waiting for this thread's agent (shared by all members). */
@@ -79,197 +98,24 @@ type ThreadPanelProps = Props & {
   routingReasonOut?: React.MutableRefObject<{ threadId: string; reason: string } | null>;
 };
 
-interface PendingImage {
-  id: string;
-  file: File;
-  localUrl: string;
-  uploading: boolean;
-  uploaded: boolean;
-  error?: string;
-  dbId?: string;
-  url?: string;
-  key?: string;
-}
+/** The Replay backend (recorded turns, no sandbox or model) for UI work. */
+const REPLAY_ENABLED = process.env.NEXT_PUBLIC_AGENT_REPLAY_ENABLED === '1';
 
-// ============================================================================
-// Structured error from the API
-// ============================================================================
-interface StructuredError {
-  message: string;
-  type: AgentErrorType;
-  retryAfter?: number;
-  /** The raw error text, when `message` is a plain-language rewrite of it. */
-  details?: string;
-}
-
-const PROVIDER_LABELS: Record<string, string> = {
-  openai: 'OpenAI',
-  anthropic: 'Anthropic',
-  google: 'Google',
-  xai: 'xAI',
-  fireworks: 'Fireworks',
-};
-
-function parseError(raw: string): StructuredError {
+/**
+ * A request that never became a turn (refused, or the network failed) comes
+ * back as a response body. Our routes answer `{ error, reason? }`.
+ */
+function parseRefusal(raw: string): { message: string; reason?: string; retryAfter?: number } {
   try {
-    const parsed = JSON.parse(raw) as { error?: string; errorType?: AgentErrorType; retryAfter?: number; message?: string };
+    const parsed = JSON.parse(raw) as { error?: string; message?: string; reason?: string; retryAfter?: number };
     return {
       message: parsed.error ?? parsed.message ?? raw,
-      type: (parsed.errorType as AgentErrorType) ?? 'unknown',
-      retryAfter: parsed.retryAfter,
+      ...(typeof parsed.reason === 'string' ? { reason: parsed.reason } : {}),
+      ...(typeof parsed.retryAfter === 'number' ? { retryAfter: parsed.retryAfter } : {}),
     };
   } catch {
-    return { message: raw, type: 'unknown' };
+    return { message: raw };
   }
-}
-
-// ============================================================================
-// ToolCard subcomponent
-// ============================================================================
-function ToolStep({ toolName, state, content }: { toolName: string; state: string; content: React.ReactNode }) {
-  const [open, setOpen] = useState(false);
-  const isDone = state === 'output-available';
-  const isRunning = state === 'input-available' || state === 'partial-call';
-
-  return (
-    <div>
-      {/* Flex row — fixed height, circle is first item so line position is exact */}
-      <div className="flex items-center gap-2.5 h-7 pointer-coarse:h-9">
-        {/* Circle — 14px wide, opaque bg-surface hides the line behind it */}
-        <div className="shrink-0 z-10 size-[14px] rounded-full border-[1.5px] border-border bg-surface flex items-center justify-center">
-          {isDone && <Check size={8} className="text-muted" />}
-          {isRunning && <Loader2 size={8} className="animate-spin text-muted" />}
-        </div>
-        {/* Clickable label */}
-        <button
-          type="button"
-          // The label fills the row's height, so the whole row is the target.
-          className="flex h-full items-center gap-1 rounded-sm p-0 text-[13px] text-muted transition-colors hover:text-fg pointer-coarse:text-sm"
-          onClick={() => setOpen(v => !v)}
-        >
-          <span className="font-medium" title={toolName}>{formatToolName(toolName)}</span>
-          {open ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
-        </button>
-      </div>
-      {/* Expanded content */}
-      {open && <div className="pl-[26px] pb-1.5">{content}</div>}
-    </div>
-  );
-}
-
-// ============================================================================
-// Subagent (Task) nested timeline
-// ============================================================================
-//
-// When Claude Code spins up a Task subagent, the translator routes the
-// subagent's inner work (text, thinking, tool calls) into a single
-// `data-claude-code-subagent` part keyed by the parent Task tool-use id,
-// rather than flattening it into the main thread. Here we render those steps
-// as a collapsible block nested under the Task step so the subagent's actions
-// are clearly attributed to it.
-function SubagentStepRow({ step }: { step: SubagentStep }) {
-  const [open, setOpen] = useState(false);
-  if (step.kind === 'text') {
-    return <div className="text-xs text-fg/80 py-0.5 min-w-0 break-words [overflow-wrap:anywhere]"><Markdown content={step.text} /></div>;
-  }
-  if (step.kind === 'thinking') {
-    return <div className="text-xs italic text-muted py-0.5 whitespace-pre-wrap break-words">{step.text}</div>;
-  }
-  return (
-    <div className="py-0.5">
-      <button
-        type="button"
-        className="flex items-center gap-1.5 text-xs text-muted hover:text-fg transition-colors w-full text-left"
-        onClick={() => setOpen(v => !v)}
-      >
-        {step.status === 'running'
-          ? <Loader2 size={9} className="animate-spin shrink-0" />
-          : step.status === 'error'
-            ? <AlertCircle size={9} className="text-danger shrink-0" />
-            : <Check size={9} className="shrink-0 text-muted" />}
-        <span className="font-medium truncate">{step.toolName}</span>
-        {open ? <ChevronDown size={10} className="ml-auto shrink-0" /> : <ChevronRight size={10} className="ml-auto shrink-0" />}
-      </button>
-      {open && (
-        <pre className="mt-1 text-[11px] overflow-auto bg-surface p-1.5 rounded border border-border whitespace-pre-wrap break-words max-h-40">
-          {JSON.stringify(step.input, null, 2)}
-          {step.output ? `\n\n— output —\n${step.output}` : ''}
-        </pre>
-      )}
-    </div>
-  );
-}
-
-function SubagentCard({ steps, label }: { steps: SubagentStep[]; label?: string }) {
-  const [open, setOpen] = useState(true);
-  const toolCount = steps.reduce((n, s) => (s.kind === 'tool' ? n + 1 : n), 0);
-  if (steps.length === 0) return null;
-  return (
-    <div className="ml-[26px] mt-1 mb-1.5 border-l-2 border-accent/30 pl-3">
-      <button
-        type="button"
-        className="flex items-center gap-1.5 text-xs w-full text-left hover:opacity-80 transition-opacity"
-        onClick={() => setOpen(v => !v)}
-      >
-        <span className="font-medium text-accent/80">Subagent{label ? ` · ${label}` : ''}</span>
-        <span className="text-[11px] text-muted tabular-nums">{toolCount} action{toolCount !== 1 ? 's' : ''}</span>
-        {open ? <ChevronDown size={10} className="ml-auto shrink-0 text-muted" /> : <ChevronRight size={10} className="ml-auto shrink-0 text-muted" />}
-      </button>
-      {open && (
-        <div className="mt-1 space-y-0.5">
-          {steps.map((s, i) => <SubagentStepRow key={i} step={s} />)}
-        </div>
-      )}
-    </div>
-  );
-}
-
-// ============================================================================
-// Token display formatter
-// ============================================================================
-/** Icon button in the chat header: 44px touch target on phones, 28px on desktop. */
-const headerIconButton =
-  'relative flex size-11 items-center justify-center rounded-md text-muted transition-colors hover:bg-elevated hover:text-fg md:size-7';
-
-/** Hover wrapper for the usage label — the tooltip spells out every allowance. */
-function GaugeWithTooltip({
-  label,
-  lines,
-  children,
-}: {
-  label: string;
-  lines: string[];
-  children: React.ReactNode;
-}) {
-  const [hovered, setHovered] = useState(false);
-  const tooltipRef = useClampToViewport<HTMLDivElement>(hovered);
-  return (
-    <div
-      className="relative inline-flex"
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-    >
-      {children}
-      {hovered && (
-        <div
-          ref={tooltipRef}
-          className="pointer-events-none absolute bottom-full right-0 z-50 mb-1.5 w-max max-w-[min(280px,calc(100vw-16px))] rounded-lg border border-border bg-bg dark:border-border-strong dark:bg-elevated inset-shadow-bevel-top px-3 py-2 shadow-lg"
-        >
-          <div className="text-xs font-medium text-fg">{label}</div>
-          {lines.map((line, i) => (
-            <div key={i} className="text-xs leading-relaxed text-muted tabular-nums">{line}</div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function formatTokenCount(tokens: number): string {
-  const trim = (n: number) => n.toFixed(1).replace(/\.0$/, '');
-  if (tokens >= 1_000_000) return `${trim(tokens / 1_000_000)}M`;
-  if (tokens >= 1000) return `${trim(tokens / 1000)}K`;
-  return String(tokens);
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -334,6 +180,9 @@ function AgentThreadPanel({
   threadsAttention,
   onThreadChanged,
   liveTurnId,
+  liveBackend,
+  liveTurnUserId,
+  undo,
   lastTurnEndedAt,
   queue,
   people,
@@ -355,28 +204,24 @@ function AgentThreadPanel({
       method: 'POST',
     }).catch(() => {});
   }, [projectId, threadId]);
-  const [hasOpenAIKey, setHasOpenAIKey] = useState<boolean | null>(null);
-  const [hasAnthropicKey, setHasAnthropicKey] = useState<boolean | null>(null);
-  const [hasClaudeOAuth, setHasClaudeOAuth] = useState<boolean | null>(null);
-  const [hasCodexOAuth, setHasCodexOAuth] = useState<boolean | null>(null);
-  const [hasMoonshotKey, setHasMoonshotKey] = useState<boolean | null>(null);
-  const [hasFireworksKey, setHasFireworksKey] = useState<boolean | null>(null);
-  const [hasGoogleKey, setHasGoogleKey] = useState<boolean | null>(null);
-  const [hasXaiKey, setHasXaiKey] = useState<boolean | null>(null);
-  const [hasTogetherKey, setHasTogetherKey] = useState<boolean | null>(null);
-  // Server flag (USE_TOGETHER_KIMI): Kimi K2.7 is served by Together AI, not Fireworks.
-  const [useTogetherKimi, setUseTogetherKimi] = useState(false);
+  const creds = useProviderCreds();
+  const { hasOpenAIKey, hasAnthropicKey, hasClaudeOAuth, hasCodexOAuth, hasFireworksKey, hasGoogleKey, hasXaiKey, hasTogetherKey, useTogetherKimi } = creds;
   const [showSettings, setShowSettings] = useState(false);
-  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  // Slot in the workspace's phone top bar (absent in workspaces without one).
-  const [mobileSlot, setMobileSlot] = useState<HTMLElement | null>(null);
-  useEffect(() => {
-    setMobileSlot(document.getElementById('workspace-chat-actions'));
-  }, []);
   const [projectName, setProjectName] = useState<string | null>(null);
-  const [agentError, setAgentError] = useState<StructuredError | null>(null);
-  const [retryCountdown, setRetryCountdown] = useState<number | null>(null);
+  // A request that never became a turn (refused, network). A turn's own
+  // failure is saved with its message and read from there (tailFailure).
+  const [agentError, setAgentError] = useState<AgentFailure | null>(null);
+  // What the status line says: the agent's report from the stream, and
+  // before there is a stream, the server's startup step.
+  const [agentStatus, setAgentStatus] = useState<AgentStatus | null>(null);
+  const [preStreamPhase, setPreStreamPhase] = useState<StartupPhase | null>(null);
+  // Live output of running commands, by tool call id (never saved).
+  const [progress, setProgress] = useState<Record<string, string>>({});
+  // Set when the stream carried the turn's failure, so the plain error chunk
+  // that follows it is not shown a second time.
+  const streamFailureRef = useRef(false);
+  // Failures the user dismissed (by message id).
+  const [dismissedFailure, setDismissedFailure] = useState<string | null>(null);
   const [limitPayload, setLimitPayload] = useState<LimitReachedPayload | null>(null);
   const [userTier, setUserTier] = useState<'free' | 'pro' | 'max'>('free');
   const { toast } = useToast();
@@ -384,17 +229,10 @@ function AgentThreadPanel({
   // --- Input state (v6: managed externally) ---
   const [input, setInput] = useState('');
 
-  // --- Image attachment state ---
-  const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
-  const pendingUploadsRef = useRef<Map<string, Promise<void>>>(new Map());
-  const fileInputRef = useRef<HTMLInputElement>(null);
-
-  // --- Simulator screenshot state (swift projects only) ---
-  // `simShotAvailable` mirrors whether the sibling SwiftSimulatorPreview has a
-  // live frame to grab; `capturingSimShot` debounces the in-flight grab.
+  // --- Image attachments (and, for Swift projects, simulator screenshots) ---
   const isSwift = platform === 'swift';
-  const [simShotAvailable, setSimShotAvailable] = useState(false);
-  const [capturingSimShot, setCapturingSimShot] = useState(false);
+  const images = useImageAttachments({ projectId, isSwift, toast });
+  const pendingImages = images.pendingImages;
 
   // --- Lightbox state ---
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
@@ -706,15 +544,15 @@ function AgentThreadPanel({
   // The container queues system notes into this thread; it sends the same
   // acknowledgement (see below, "agent-modal-complete").
   if (routingReasonOut) routingReasonOut.current = { threadId, reason: derivedBackend.reason };
-  // Who to name when the model provider is down. ChatGPT-plan turns talk to
-  // OpenAI's ChatGPT backend directly (not the API), so say that.
-  const outageProviderLabelRef = useRef('The model provider');
-  outageProviderLabelRef.current =
+  // Who to name when a request fails before any turn runs. ChatGPT-plan
+  // turns talk to OpenAI's ChatGPT backend directly (not the API), so say that.
+  const providerLabelRef = useRef('The model provider');
+  providerLabelRef.current =
     derivedBackend.reason === 'codex_oauth_opencode'
       ? "OpenAI's ChatGPT service"
       : model === 'fireworks-kimi-k2p7' && useTogetherKimi
         ? 'Together AI'
-        : PROVIDER_LABELS[MODEL_CONFIGS[model].provider] ?? 'The model provider';
+        : PROVIDER_DISPLAY_NAME[MODEL_CONFIGS[model].provider] ?? 'The model provider';
 
   // --- Stable transport ref (v6) ---
   // Endpoint is chosen per-request from the derived agent backend (see
@@ -757,9 +595,14 @@ function AgentThreadPanel({
       // a Stop-button abort mid-stream so that preamble stays coherent.
       const finalMessages = repairOrphanedToolCalls(scoped);
 
+      // `/replay <recording>` plays a recorded turn instead of running one
+      // (dev and preview deployments only; see src/lib/agent/replay-fixtures.ts).
+      const lastText = finalMessages[finalMessages.length - 1]?.parts?.find((p: AnyPart) => p?.type === 'text')?.text;
+      const replay = REPLAY_ENABLED && typeof lastText === 'string' && /^\s*\/replay\b/i.test(lastText);
+
       return {
         body: { ...(body ?? {}), messages: finalMessages, routingReason: routingReasonRef.current },
-        api: backend === 'claude-code' ? '/api/agent/claude-code' : '/api/agent/opencode',
+        api: replay ? '/api/agent/replay' : backend === 'claude-code' ? '/api/agent/claude-code' : '/api/agent/opencode',
       };
     },
   }));
@@ -797,12 +640,21 @@ function AgentThreadPanel({
             ? 'Conversation history summarized to free up context.'
             : `Conversation history auto-summarized at ~${formatTokenCount(data?.preTokens ?? 0)} tokens to free up context.`,
         });
-      } else if (p.type === 'data-claude-code-status') {
-        const data = p.data as { status?: string } | undefined;
-        if (data?.status === 'compacting') setIsCompacting(true);
+      } else if (p.type === STATUS_PART) {
+        // What the agent says it is doing: a startup step, a retry it is
+        // making by itself, a compaction, or nothing special.
+        const next = p.data as AgentStatus | undefined;
+        if (!next || next.state === 'working') setAgentStatus(null);
+        else setAgentStatus(next);
+        setIsCompacting(next?.state === 'compacting');
+        setPreStreamPhase(null);
+      } else if (p.type === PROGRESS_PART) {
+        const data = p.data as ProgressPartData | undefined;
+        if (data?.toolCallId) setProgress((prev) => ({ ...prev, [data.toolCallId]: data.output }));
+      } else if (p.type === FAILURE_PART) {
+        // The turn's failure is part of its message; the banner reads it there.
+        streamFailureRef.current = true;
       }
-      // data-opencode-status ("retrying") is deliberately not surfaced yet —
-      // opencode retries transparently and the busy spinner already covers it.
     },
     onFinish({ message, isAbort }) {
       // Don't clear busy on finish — let debounce handle it
@@ -891,22 +743,22 @@ function AgentThreadPanel({
         }
       } catch { /* not JSON, fall through */ }
 
-      const parsed = parseError(msg);
-      // Provider gateway outages (e.g. an Envoy 503 page) read as gibberish —
-      // say plainly that it's the provider, keep the raw text as details.
-      const structured: StructuredError = isProviderOutage(parsed.message)
-        ? {
-            type: 'provider_unavailable',
-            message: providerOutageMessage(outageProviderLabelRef.current),
-            details: parsed.message,
-          }
-        : parsed;
-      setAgentError(structured);
-
-      // Start countdown for rate limit errors
-      if (structured.retryAfter && structured.retryAfter > 0) {
-        setRetryCountdown(structured.retryAfter);
+      // The turn ran and failed: its failure arrived on the stream just
+      // before this error and is shown from the message itself.
+      if (streamFailureRef.current) {
+        streamFailureRef.current = false;
+        return;
       }
+
+      // No turn ran. A refusal from our own routes is already a plain
+      // sentence; anything else (a gateway page, a network error) is
+      // classified from its text.
+      const refusal = parseRefusal(msg);
+      setAgentError(
+        refusal.reason
+          ? { class: 'agent_error', message: refusal.message, code: refusal.reason, retryable: refusal.reason === 'capacity' }
+          : failureFromText(refusal.message, { provider: providerLabelRef.current }),
+      );
     },
     async onToolCall({ toolCall }) {
       try {
@@ -1334,6 +1186,14 @@ function AgentThreadPanel({
     const newActions: ToolCallData[] = [];
     for (const m of messages) {
       if (m.role !== 'assistant') continue;
+      // The step's work item, when the turn has them: what an edit changed.
+      const work = new Map<string, WorkPartData['item']>();
+      for (const part of m.parts) {
+        if (part.type === WORK_PART) {
+          const item = (part as { data?: WorkPartData }).data?.item;
+          if (item?.id) work.set(item.id, item);
+        }
+      }
       for (const part of m.parts) {
         if (!isToolUIPart(part)) continue;
         const toolName = getToolName(part);
@@ -1351,9 +1211,15 @@ function AgentThreadPanel({
           if (state === 'output-available') endTurnFound = true;
           continue;
         }
-        const key = `${toolCallId}:${state}`;
+        const item = work.get(toolCallId);
+        // The work item can land a moment after the tool's result.
+        const key = `${toolCallId}:${state}:${item?.status ?? ''}`;
         if (seenServerToolsRef.current.has(key)) continue;
         seenServerToolsRef.current.add(key);
+        const edited = item?.kind === 'file_change' && item.files?.length === 1 ? item.files[0] : null;
+        const fileChange = edited
+          ? { filePath: edited.path, additions: edited.additions, deletions: edited.deletions, diff: edited.diff }
+          : undefined;
 
         const args = (tc.input ?? {}) as Record<string, unknown>;
         const isDone = state === 'output-available';
@@ -1365,6 +1231,7 @@ function AgentThreadPanel({
             toolName,
             args,
             status: 'invoked',
+            ...(fileChange ? { fileChange } : {}),
             startedAt: Date.now(),
           });
         } else if (isDone || isError) {
@@ -1393,6 +1260,7 @@ function AgentThreadPanel({
             toolName,
             args,
             status: derivedStatus,
+            ...(fileChange ? { fileChange } : {}),
             startedAt: Date.now(),
             finishedAt: Date.now(),
             resultPreview: preview.slice(0, 400),
@@ -1438,21 +1306,6 @@ function AgentThreadPanel({
     }
     setTokenEstimate(SYSTEM_PROMPT_TOKENS + TOOLS_TOKENS + msgTokens);
   }, [messages.length]);
-
-  // Rate limit countdown timer
-  useEffect(() => {
-    if (retryCountdown === null || retryCountdown <= 0) return;
-    const timer = setInterval(() => {
-      setRetryCountdown(prev => {
-        if (prev === null || prev <= 1) {
-          clearInterval(timer);
-          return null;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => clearInterval(timer);
-  }, [retryCountdown]);
 
   // Remove only the "prompt" query param from the URL without reloading
   const removePromptFromUrl = useCallback(() => {
@@ -1517,56 +1370,6 @@ function AgentThreadPanel({
     markViewed();
     return () => { cancelled = true; };
   }, [projectId, threadId, setMessages, markViewed]);
-
-  // Load project model and user settings (BYOK presence)
-  useEffect(() => {
-    (async () => {
-      try {
-        // The model is per thread (see the chat load above); the agent
-        // backend is derived per-render from (model, platform, creds).
-      } catch {}
-      try {
-        const s = await fetch('/api/user-settings');
-        if (s.ok) {
-          const data = await s.json();
-          setHasOpenAIKey(Boolean(data?.hasOpenAIKey));
-          setHasAnthropicKey(Boolean(data?.hasAnthropicKey));
-          setHasClaudeOAuth(Boolean(data?.hasClaudeOAuth));
-          setHasCodexOAuth(Boolean(data?.hasCodexOAuth));
-          setHasMoonshotKey(Boolean(data?.hasMoonshotKey));
-          setHasFireworksKey(Boolean(data?.hasFireworksKey));
-          setHasGoogleKey(Boolean(data?.hasGoogleKey));
-          setHasXaiKey(Boolean(data?.hasXaiKey));
-          setHasTogetherKey(Boolean(data?.hasTogetherKey));
-          setUseTogetherKimi(Boolean(data?.useTogetherKimi));
-        }
-      } catch {}
-    })();
-  }, [projectId]);
-
-  // Refresh provider access when settings modal closes
-  useEffect(() => {
-    const handler = () => {
-      fetch('/api/user-settings')
-        .then(r => r.ok ? r.json() : null)
-        .then((data: Record<string, unknown> | null) => {
-          if (!data) return;
-          setHasOpenAIKey(Boolean(data?.hasOpenAIKey));
-          setHasAnthropicKey(Boolean(data?.hasAnthropicKey));
-          setHasClaudeOAuth(Boolean(data?.hasClaudeOAuth));
-          setHasCodexOAuth(Boolean(data?.hasCodexOAuth));
-          setHasMoonshotKey(Boolean(data?.hasMoonshotKey));
-          setHasFireworksKey(Boolean(data?.hasFireworksKey));
-          setHasGoogleKey(Boolean(data?.hasGoogleKey));
-          setHasXaiKey(Boolean(data?.hasXaiKey));
-          setHasTogetherKey(Boolean(data?.hasTogetherKey));
-          setUseTogetherKimi(Boolean(data?.useTogetherKimi));
-        })
-        .catch(() => {});
-    };
-    window.addEventListener('settings-closed', handler);
-    return () => window.removeEventListener('settings-closed', handler);
-  }, []);
 
   // Persist new messages — only when message count changes (not during streaming content updates)
   useEffect(() => {
@@ -1733,11 +1536,71 @@ function AgentThreadPanel({
 
   enqueueOnServerRef.current = enqueueOnServer;
 
-  const onFormSubmit = useCallback(async (e: React.FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    const hasText = input.trim().length > 0;
+  // --- Steering: send a message INTO the running turn ---
+  // The agent reads it at its next step instead of after the turn ends. Only
+  // offered when the agent running the turn supports it and this user
+  // started the turn (it runs on their account); the server queues the
+  // message instead whenever it cannot be delivered, so nothing is lost.
+  const [pendingSteers, setPendingSteers] = useState<PendingSteer[]>([]);
+  const steerNow = useCallback(async (text: string): Promise<void> => {
+    const id = crypto.randomUUID();
+    setPendingSteers((prev) => [...prev, { id, text }]);
+    let delivered = false;
+    try {
+      const res = await fetch(
+        `/api/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/steer`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, text, routingReason: routingReasonRef.current }) },
+      );
+      const data = (await res.json().catch(() => ({}))) as { delivered?: boolean; error?: string };
+      if (!res.ok) toast({ title: 'Could not send your message', description: data.error });
+      delivered = res.ok && data.delivered === true;
+    } catch {
+      toast({ title: 'Could not send your message' });
+    }
+    // Not delivered into the turn: the server queued it, and it shows there.
+    if (!delivered) setPendingSteers((prev) => prev.filter((s) => s.id !== id));
+    onThreadChangedRefForQueue.current();
+  }, [projectId, threadId, toast, onThreadChangedRefForQueue]);
+
+  // A steer leaves the "waiting to be read" list when the agent reads it
+  // (it then appears in the transcript) or when the turn is over.
+  useEffect(() => {
+    if (pendingSteers.length === 0) return;
+    const read = new Set<string>();
+    for (const part of messages[messages.length - 1]?.parts ?? []) {
+      if (part.type === STEER_PART) {
+        const id = (part as { data?: SteerPartData }).data?.id;
+        if (id) read.add(id);
+      }
+    }
+    if (read.size > 0) setPendingSteers((prev) => prev.filter((s) => !read.has(s.id)));
+  }, [messages, pendingSteers.length]);
+  useEffect(() => {
+    if (!isBusy && !liveTurnId) setPendingSteers([]);
+  }, [isBusy, liveTurnId]);
+
+  // What the agent running this thread can do (src/lib/agent/capabilities.ts).
+  const capabilities = capabilitiesFor(liveBackend ?? agentBackend);
+  const turnIsMine = liveTurnId ? liveTurnUserId === me : true;
+  const canSteer = capabilities.steering && turnIsMine && (isBusy || Boolean(liveTurnId));
+
+  const sendQueuedNow = useCallback(async (item: QueueItemSummary) => {
+    // Take it off the queue first; if that fails it is already starting.
+    const res = await fetch(
+      `/api/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/queue/${encodeURIComponent(item.id)}`,
+      { method: 'DELETE' },
+    ).catch(() => null);
+    if (!res?.ok) {
+      onThreadChangedRefForQueue.current();
+      return;
+    }
+    await steerNow(item.text);
+  }, [projectId, threadId, steerNow, onThreadChangedRefForQueue]);
+
+  const submitMessage = useCallback(async (mode: 'send' | 'steer') => {
+    const text = input.trim();
     const hasImages = pendingImages.length > 0;
-    if (!hasText && !hasImages) return;
+    if (!text && !hasImages) return;
 
     // The derivation is the gate: there is no fallback agent, so a model this
     // user can't run (missing credentials, plan too low) is refused up front
@@ -1754,31 +1617,20 @@ function AgentThreadPanel({
     }
 
     // Busy thread (this viewer's turn or anyone's) → the message waits in
-    // the thread's server-side queue and starts when the running turn ends.
-    const queueInstead = isAgentWorking || Boolean(liveTurnIdRef.current);
+    // the thread's server-side queue and starts when the running turn ends,
+    // unless the user chose to send it into the turn.
+    const busy = isAgentWorking || Boolean(liveTurnIdRef.current);
 
-    // Wait for any in-flight uploads to complete
-    if (pendingUploadsRef.current.size > 0) {
-      await Promise.allSettled(Array.from(pendingUploadsRef.current.values()));
+    if (busy && mode === 'steer' && text && !hasImages) {
+      setInput('');
+      removePromptFromUrl();
+      await steerNow(text);
+      return;
     }
 
-    // Build file parts from successfully uploaded images
-    const currentImages = pendingImages;
-    const fileParts = currentImages
-      .filter(img => img.uploaded && img.url)
-      .map(img => ({
-        type: 'file' as const,
-        mediaType: (img.file.type || 'image/jpeg') as `image/${string}`,
-        url: img.url!,
-        filename: img.file.name,
-      }));
+    const fileParts = await images.takeImages();
 
-    // Clean up pending images
-    currentImages.forEach(img => URL.revokeObjectURL(img.localUrl));
-    setPendingImages([]);
-
-    if (queueInstead) {
-      const text = input.trim();
+    if (busy) {
       setInput('');
       removePromptFromUrl();
       await enqueueOnServer([...fileParts, ...(text ? [{ type: 'text' as const, text }] : [])]);
@@ -1786,7 +1638,7 @@ function AgentThreadPanel({
     }
 
     setAgentError(null);
-    setRetryCountdown(null);
+    setDismissedFailure(null);
     setEndTurnCalled(false);
     setShowCompletionWarning(false);
     setIsBusy(true);
@@ -1796,10 +1648,15 @@ function AgentThreadPanel({
     autoContinuesUsedRef.current = 0;
     toolAbortRef.current = new AbortController();
     recoveryEpochRef.current++; // a real user send supersedes any in-flight recovery
-    sendMessage({ text: input.trim(), files: fileParts.length > 0 ? fileParts : undefined });
+    sendMessage({ text, files: fileParts.length > 0 ? fileParts : undefined });
     setInput('');
     removePromptFromUrl();
-  }, [model, derivedBackend.runnable, derivedBackend.reason, isAgentWorking, input, pendingImages, sendMessage, removePromptFromUrl, toast, enqueueOnServer]);
+  }, [model, derivedBackend.runnable, derivedBackend.reason, isAgentWorking, input, pendingImages.length, images, sendMessage, removePromptFromUrl, toast, enqueueOnServer, steerNow]);
+
+  const onFormSubmit = useCallback((e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    void submitMessage('send');
+  }, [submitMessage]);
 
   // --- Re-prompt for lazy completion ---
   const handleReprompt = useCallback(() => {
@@ -1822,8 +1679,6 @@ function AgentThreadPanel({
   const displayedTokens = (agentBackend === 'claude-code' || agentBackend === 'opencode') && claudeCodeUsage
     ? claudeCodeUsage.tokens
     : tokenEstimate;
-  const tokenRatio = maxTokens > 0 ? displayedTokens / maxTokens : 0;
-  const tokenBarColor = tokenRatio >= 0.9 ? 'bg-danger-solid' : tokenRatio >= 0.7 ? 'bg-warning-solid' : 'bg-fg/40';
 
   const placeholder = useMemo(() => 'Ask Botflow...', []);
 
@@ -1832,268 +1687,177 @@ function AgentThreadPanel({
     setInput(e.target.value);
   }, []);
 
-  // --- Handle file selection for image attachments ---
-  const MAX_IMAGES = 10;
-
-  // Add a single image File to the pending strip and kick off its upload.
-  // Shared by the file picker and the simulator-screenshot capture so both
-  // paths produce identical attachments (process → /api/chat-images/upload).
-  const enqueueImageFile = useCallback((file: File) => {
-    const pendingId = crypto.randomUUID();
-    const localUrl = URL.createObjectURL(file);
-
-    setPendingImages(prev => [...prev, {
-      id: pendingId,
-      file,
-      localUrl,
-      uploading: true,
-      uploaded: false,
-    }]);
-
-    const uploadPromise = (async () => {
-      try {
-        const processed = await processImageForUpload(file);
-        const formData = new FormData();
-        formData.append('file', processed);
-        formData.append('projectId', projectId);
-
-        const res = await fetch('/api/chat-images/upload', { method: 'POST', body: formData });
-        if (!res.ok) {
-          const data = await res.json().catch(() => ({})) as { error?: string };
-          throw new Error((data as { error?: string }).error ?? 'Upload failed');
-        }
-        const { id: dbId, url, key } = await res.json() as { id: string; url: string; key: string };
-
-        setPendingImages(prev => prev.map(img =>
-          img.id === pendingId
-            ? { ...img, uploading: false, uploaded: true, dbId, url, key }
-            : img
-        ));
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Upload failed';
-        setPendingImages(prev => prev.map(img =>
-          img.id === pendingId
-            ? { ...img, uploading: false, uploaded: false, error: msg }
-            : img
-        ));
-      } finally {
-        pendingUploadsRef.current.delete(pendingId);
-      }
-    })();
-
-    pendingUploadsRef.current.set(pendingId, uploadPromise);
-  }, [projectId]);
-
-  const handleFileSelect = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const allFiles = Array.from(e.target.files ?? []);
-    if (allFiles.length === 0) return;
-    e.target.value = '';
-
-    const slots = MAX_IMAGES - pendingImages.length;
-    if (slots <= 0) {
-      toast({ title: `Maximum ${MAX_IMAGES} images per message` });
-      return;
-    }
-    const files = allFiles.slice(0, slots);
-    if (files.length < allFiles.length) {
-      toast({ title: `Maximum ${MAX_IMAGES} images per message — ${allFiles.length - files.length} file(s) skipped` });
-    }
-
-    for (const file of files) enqueueImageFile(file);
-  }, [pendingImages.length, toast, enqueueImageFile]);
-
-  // --- Remove a pending image ---
-  const handleRemoveImage = useCallback((pendingId: string) => {
-    setPendingImages(prev => {
-      const img = prev.find(i => i.id === pendingId);
-      if (img) {
-        URL.revokeObjectURL(img.localUrl);
-        if (img.dbId) {
-          fetch('/api/chat-images/delete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ id: img.dbId }),
-          }).catch(() => {});
-        }
-      }
-      return prev.filter(i => i.id !== pendingId);
-    });
-  }, []);
-
-  // --- Simulator screenshot bridge (swift projects) ---
-  // The SwiftSimulatorPreview is a sibling component that owns the streaming
-  // canvas and its live/stopped state. It can't be reached through props from
-  // here, so we coordinate over window events (the pattern this codebase
-  // already uses for cross-component signals), scoped by projectId:
-  //   • it broadcasts `swift-sim-availability` whenever a live frame becomes
-  //     (un)grabbable — we mirror that into `simShotAvailable` to enable/gray
-  //     the button. We also fire a one-shot query on mount in case the sim
-  //     went live before this listener attached.
+  // --- Before the stream: what the server is doing to start the turn ---
+  // Waking the sandbox, installing or launching the agent all happen before
+  // there is a stream to report on. The starters record each step
+  // (src/lib/agent/startup-phase.ts); read it while the request is pending.
   useEffect(() => {
-    if (!isSwift) return;
-    const onAvail = (e: Event) => {
-      const d = (e as CustomEvent<{ projectId: string; available: boolean }>).detail;
-      if (!d || d.projectId !== projectId) return;
-      setSimShotAvailable(Boolean(d.available));
-    };
-    window.addEventListener('swift-sim-availability', onAvail);
-    window.dispatchEvent(new CustomEvent('swift-sim-availability-query', { detail: { projectId } }));
-    return () => window.removeEventListener('swift-sim-availability', onAvail);
-  }, [isSwift, projectId]);
-
-  // Request a fresh grab of the simulator screen and, when it comes back,
-  // funnel it through the normal image-attachment pipeline so it rides along
-  // with the next message exactly like a manually-uploaded screenshot.
-  const handleCaptureSimShot = useCallback(() => {
-    if (!simShotAvailable || capturingSimShot) return;
-    if (pendingImages.length >= MAX_IMAGES) {
-      toast({ title: `Maximum ${MAX_IMAGES} images per message` });
+    if (status !== 'submitted') {
+      setPreStreamPhase(null);
       return;
     }
-    setCapturingSimShot(true);
-    const requestId = crypto.randomUUID();
-    // Mutable holder (vs. plain `let`s) so `finish` can clear the timeout and
-    // guard against double-settle without tripping prefer-const / TDZ ordering.
-    const pending: { settled: boolean; timer?: ReturnType<typeof setTimeout> } = { settled: false };
+    let cancelled = false;
+    const read = async () => {
+      try {
+        const res = await fetch(
+          `/api/agent/claude-code/turn-status?projectId=${encodeURIComponent(projectId)}&threadId=${encodeURIComponent(threadId)}`,
+        );
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { startupPhase?: StartupPhase | null };
+        if (!cancelled) setPreStreamPhase(data.startupPhase ?? null);
+      } catch { /* display only */ }
+    };
+    const first = setTimeout(read, 600);
+    const timer = setInterval(read, 1500);
+    return () => {
+      cancelled = true;
+      clearTimeout(first);
+      clearInterval(timer);
+    };
+  }, [status, projectId, threadId]);
 
-    const finish = (result: { blob?: Blob; error?: string }) => {
-      if (pending.settled) return;
-      pending.settled = true;
-      window.removeEventListener('swift-sim-capture-response', onResp);
-      if (pending.timer) clearTimeout(pending.timer);
-      setCapturingSimShot(false);
-      if (result.error || !result.blob) {
-        toast({ title: "Couldn't capture the simulator", description: result.error ?? 'No frame available yet.' });
+  // When the agent goes quiet, so does its status and any live output.
+  useEffect(() => {
+    if (!isBusy) {
+      setAgentStatus(null);
+      setProgress({});
+    }
+  }, [isBusy]);
+
+  // --- The newest turn's failure ---
+  // A failed turn's reason is saved with its message, so everyone viewing
+  // the thread (and a reload) sees the same thing. It is shown as a banner
+  // while that turn is still the last thing in the chat.
+  const tailFailure = useMemo((): { id: string; failure: AgentFailure } | null => {
+    const last = messages[messages.length - 1];
+    if (!last || last.role !== 'assistant') return null;
+    const part = last.parts.find((p) => p.type === FAILURE_PART) as { data?: FailurePartData } | undefined;
+    const failure = part?.data?.failure;
+    return failure && failure.class !== 'stopped' ? { id: last.id, failure } : null;
+  }, [messages]);
+  const shownFailure =
+    agentError ?? (tailFailure && tailFailure.id !== dismissedFailure && !isAgentWorking ? tailFailure.failure : null);
+
+  /** Send the last user message again. */
+  const retryLastMessage = useCallback(() => {
+    setAgentError(null);
+    if (tailFailure) setDismissedFailure(tailFailure.id);
+    const lastUser = [...messagesRef.current].reverse().find((m) => m.role === 'user');
+    const textPart = lastUser?.parts.find((p) => p.type === 'text');
+    const text = textPart && 'text' in textPart ? textPart.text : '';
+    if (!text) return;
+    setIsBusy(true);
+    userStoppedRef.current = false;
+    toolAbortRef.current = new AbortController();
+    recoveryEpochRef.current++;
+    sendMessage({ text });
+  }, [sendMessage, tailFailure]);
+
+  /** A "continue" that starts by itself when the usage limit resets. It sits
+   *  in the thread's queue until then, where it can be removed. */
+  const resumeAtReset = useCallback(async (resetAt: string) => {
+    try {
+      const res = await fetch(
+        `/api/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/queue`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            message: {
+              id: crypto.randomUUID(),
+              role: 'user',
+              parts: [{ type: 'text', text: '[system-note] The usage limit that stopped your last turn has reset. Continue from where you left off; if the task was already complete, say so briefly.' }],
+            },
+            routingReason: routingReasonRef.current,
+            notBefore: resetAt,
+          }),
+        },
+      );
+      if (!res.ok) toast({ title: 'Could not schedule the resume' });
+    } catch {
+      toast({ title: 'Could not schedule the resume' });
+    }
+    onThreadChangedRefForQueue.current();
+  }, [projectId, threadId, toast, onThreadChangedRefForQueue]);
+  // A resume already waiting in the queue (so the banner says so instead of offering another).
+  const scheduledResume = queue.find((q) => q.notBefore)?.notBefore ?? null;
+
+  // --- Undo a turn, and redo ---
+  // Undo puts the project's files back to before the turn and hides its
+  // messages (src/lib/agent/checkpoints/rewind.ts). It changes files for
+  // every chat in the project, so it waits until no agent is running.
+  const [undoingTurnId, setUndoingTurnId] = useState<string | null>(null);
+  const [redoing, setRedoing] = useState(false);
+  const undoTurn = useCallback(async (turnId: string, laterTurns: number) => {
+    const scope = laterTurns === 0
+      ? 'Undo this turn?'
+      : `Rewind to before this turn? The ${laterTurns} turn${laterTurns === 1 ? '' : 's'} after it will be undone too.`;
+    const confirmed = window.confirm(
+      `${scope}\n\nThe project's files go back to how they were before it, including edits you made yourself since then. You can redo this until you send another message.`,
+    );
+    if (!confirmed) return;
+    setUndoingTurnId(turnId);
+    try {
+      const res = await fetch(
+        `/api/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/rewind`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ turnId }) },
+      );
+      const data = (await res.json().catch(() => ({}))) as { error?: string; prompt?: { text?: string } };
+      if (!res.ok) {
+        toast({ title: 'Could not undo the turn', description: data.error });
         return;
       }
-      const ext = result.blob.type === 'image/png' ? 'png' : 'jpg';
-      const file = new File([result.blob], `simulator-${Date.now()}.${ext}`, { type: result.blob.type || 'image/jpeg' });
-      enqueueImageFile(file);
-    };
-
-    function onResp(e: Event) {
-      const d = (e as CustomEvent<{ projectId: string; requestId: string; blob?: Blob; error?: string }>).detail;
-      if (!d || d.projectId !== projectId || d.requestId !== requestId) return;
-      finish({ blob: d.blob, error: d.error });
+      setAgentError(null);
+      setShowCompletionWarning(false);
+      await reloadMessages();
+      // The undone prompt goes back in the composer, ready to edit and resend.
+      if (data.prompt?.text && !data.prompt.text.trimStart().startsWith('[system-note]')) {
+        setInput((current) => current || data.prompt!.text!);
+      }
+      window.dispatchEvent(new CustomEvent('agent-turn-finished', { detail: { projectId } }));
+    } catch {
+      toast({ title: 'Could not undo the turn' });
+    } finally {
+      setUndoingTurnId(null);
+      onThreadChangedRefForQueue.current();
     }
+  }, [projectId, threadId, toast, reloadMessages, onThreadChangedRefForQueue]);
 
-    window.addEventListener('swift-sim-capture-response', onResp);
-    pending.timer = setTimeout(() => finish({ error: 'The preview did not respond. Make sure it is running.' }), 5000);
-    window.dispatchEvent(new CustomEvent('swift-sim-capture-request', { detail: { projectId, requestId } }));
-  }, [simShotAvailable, capturingSimShot, pendingImages.length, projectId, enqueueImageFile, toast]);
-
-  // --- Error display component ---
-  const renderError = () => {
-    if (!agentError) return null;
-
-    let errorContent: React.ReactNode;
-    switch (agentError.type) {
-      case 'rate_limit':
-        errorContent = (
-          <p className="flex-1 text-xs leading-relaxed whitespace-pre-wrap">
-            Rate limited.{retryCountdown !== null && retryCountdown > 0
-              ? ` Resets in ${retryCountdown}s.`
-              : ' Please wait a moment and try again.'}
-          </p>
-        );
-        break;
-      case 'auth':
-        errorContent = (
-          <p className="flex-1 text-xs leading-relaxed whitespace-pre-wrap">
-            Authentication error. Check your API key in{' '}
-            <button type="button" onClick={() => setShowSettings(true)} className="underline hover:text-danger">Settings</button>.
-          </p>
-        );
-        break;
-      case 'context_overflow':
-        errorContent = (
-          <p className="flex-1 text-xs leading-relaxed whitespace-pre-wrap">
-            Context too large. Try sending a shorter message or{' '}
-            <button
-              type="button"
-              onClick={async () => {
-                const confirmed = window.confirm('Reset chat to free up context? This will delete all messages.');
-                if (!confirmed) return;
-                try {
-                  const r = await fetch(`/api/chat?projectId=${encodeURIComponent(projectId)}&threadId=${encodeURIComponent(threadId)}`, { method: 'DELETE' });
-                  const data = await r.json().catch(() => ({} as { currentSegmentId?: string }));
-                  if (typeof data.currentSegmentId === 'string') setCurrentSegmentId(data.currentSegmentId);
-                  savedIdsRef.current.clear();
-                  segmentByMessageIdRef.current.clear();
-                  lastAssistantSavedRef.current = null;
-                  setMessages([]);
-                  setAgentError(null);
-                  setPendingImages(prev => { prev.forEach(img => URL.revokeObjectURL(img.localUrl)); return []; });
-                  // Wipe the browser-log ring buffer too — fresh segment, fresh slate.
-                  fetch(`/api/projects/${encodeURIComponent(projectId)}/browser-log`, { method: 'DELETE' }).catch(() => {});
-                } catch {}
-              }}
-              className="underline hover:text-danger"
-            >
-              reset the conversation
-            </button>.
-          </p>
-        );
-        break;
-      case 'provider_unavailable':
-        errorContent = (
-          <div className="flex-1 space-y-1">
-            <p className="text-xs leading-relaxed">{agentError.message}</p>
-            {agentError.details && (
-              <p className="text-[11px] leading-snug text-red-400/60 break-words [overflow-wrap:anywhere]">
-                {agentError.details}
-              </p>
-            )}
-          </div>
-        );
-        break;
-      default:
-        errorContent = <p className="flex-1 text-xs leading-relaxed whitespace-pre-wrap">{agentError.message}</p>;
+  const redoUndo = useCallback(async () => {
+    setRedoing(true);
+    try {
+      const res = await fetch(
+        `/api/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}/rewind/redo`,
+        { method: 'POST' },
+      );
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        toast({ title: 'Could not redo', description: data.error });
+        return;
+      }
+      await reloadMessages();
+      window.dispatchEvent(new CustomEvent('agent-turn-finished', { detail: { projectId } }));
+    } catch {
+      toast({ title: 'Could not redo' });
+    } finally {
+      setRedoing(false);
+      onThreadChangedRefForQueue.current();
     }
+  }, [projectId, threadId, toast, reloadMessages, onThreadChangedRefForQueue]);
 
-    return (
-      <div className="flex items-start gap-2.5 rounded-xl px-3.5 py-3 bg-danger-soft border border-danger-border text-danger">
-        <AlertCircle size={14} className="mt-0.5 shrink-0" />
-        {errorContent}
-        <div className="flex items-center gap-1 shrink-0">
-          {agentError.type !== 'auth' && (
-            <button
-              type="button"
-              onClick={() => {
-                setAgentError(null);
-                setRetryCountdown(null);
-                // Re-submit the last user message as a retry
-                const lastUserMsg = [...messages].reverse().find(m => m.role === 'user');
-                if (lastUserMsg) {
-                  const textPart = lastUserMsg.parts.find(p => p.type === 'text');
-                  const content = textPart && 'text' in textPart ? textPart.text : '';
-                  if (content) {
-                    setIsBusy(true);
-                    toolAbortRef.current = new AbortController();
-                    recoveryEpochRef.current++;
-                    sendMessage({ text: content });
-                  }
-                }
-              }}
-              className="text-danger/60 hover:text-danger transition-colors"
-              aria-label="Retry"
-              title="Retry"
-            >
-              <RotateCcw size={13} />
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => { setAgentError(null); setRetryCountdown(null); }}
-            className="text-danger/60 hover:text-danger transition-colors"
-            aria-label="Dismiss"
-          >
-            <IconX size={13} />
-          </button>
-        </div>
-      </div>
-    );
-  };
+  // Someone else undid or redid a turn: the saved transcript changed.
+  const undoSeenRef = useRef<string | null>(undo?.undoId ?? null);
+  useEffect(() => {
+    const current = undo?.undoId ?? null;
+    if (current === undoSeenRef.current) return;
+    undoSeenRef.current = current;
+    if (!initialized || isBusyRef.current || undoingTurnId || redoing) return;
+    void reloadMessages();
+  }, [undo?.undoId, initialized, undoingTurnId, redoing, reloadMessages]);
+
+  const undoDisabledReason = isAgentWorking || liveTurnId
+    ? 'Wait for the agent to finish, or stop it, before undoing.'
+    : null;
 
   // Deletes this chat's messages and starts a fresh segment.
   const clearChat = async () => {
@@ -2115,10 +1879,9 @@ function AgentThreadPanel({
       // Wipe browser-log ring buffer — new segment, fresh slate.
       fetch(`/api/projects/${encodeURIComponent(projectId)}/browser-log`, { method: 'DELETE' }).catch(() => {});
       // Clean up any pending image attachments
-      setPendingImages(prev => {
-        prev.forEach(img => URL.revokeObjectURL(img.localUrl));
-        return [];
-      });
+      images.clearImages();
+      setAgentError(null);
+      setShowCompletionWarning(false);
     } catch (err) {
       console.error('Failed to reset chat:', err);
     }
@@ -2126,148 +1889,16 @@ function AgentThreadPanel({
 
   return (
     <div className={cn('flex h-full flex-col text-sm bg-surface text-fg p-2.5', className)}>
-      {/* Header: where you are (project, with a way back) on the left; the
-          three chat actions on the right. Touch targets are 44px on phones. */}
-      <div
-        className={cn(
-          'items-center justify-between gap-2 border-b border-border px-1 pb-2 pt-0.5',
-          // Where the workspace has a phone top bar, the actions live there instead.
-          mobileSlot ? 'hidden md:flex' : 'flex',
-        )}
-      >
-        <div className="flex min-w-0 items-center gap-0.5">
-          <Link
-            href="/projects"
-            title="All projects"
-            aria-label="Back to all projects"
-            className="-ml-1 hidden size-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-elevated hover:text-fg md:flex"
-          >
-            <ChevronLeft size={16} />
-          </Link>
-          <span className="truncate pl-1.5 text-[13px] font-medium text-fg md:pl-0.5" title={projectName ?? undefined}>
-            {projectName ?? '\u00A0'}
-          </span>
-        </div>
-        <div className="flex shrink-0 items-center gap-0.5">
-          <PeopleChips userIds={viewerIds} people={people} />
-          <button
-            type="button"
-            onClick={onOpenThreads}
-            title="Chats"
-            aria-label="Open chats"
-            className={headerIconButton}
-          >
-            <PanelLeft size={16} />
-            {threadsAttention && (
-              <span
-                aria-hidden
-                className={cn(
-                  'absolute right-2.5 top-2.5 size-2 rounded-full ring-2 ring-surface md:right-0.5 md:top-0.5',
-                  ATTENTION_DOT_CLASS[threadsAttention],
-                )}
-              />
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={onNewChat}
-            title="New chat"
-            aria-label="New chat"
-            className={headerIconButton}
-          >
-            <SquarePen size={16} strokeWidth={1.75} />
-          </button>
-          <div className="relative">
-            <button
-              type="button"
-              title="More"
-              aria-label="More chat actions"
-              aria-haspopup="menu"
-              aria-expanded={headerMenuOpen}
-              onClick={() => setHeaderMenuOpen((v) => !v)}
-              className={cn(headerIconButton, '-mr-1')}
-            >
-              <MoreHorizontal size={16} />
-            </button>
-            {headerMenuOpen && (
-              <>
-                <div className="fixed inset-0 z-40" onClick={() => setHeaderMenuOpen(false)} />
-                <Menu className="absolute right-0 top-full z-50 mt-1 w-52">
-                  <MenuItem
-                    onClick={() => {
-                      setHeaderMenuOpen(false);
-                      setShowSettings(true);
-                    }}
-                  >
-                    <Settings2 size={15} strokeWidth={1.75} className="text-muted" />
-                    Usage and settings
-                  </MenuItem>
-                  <MenuSeparator />
-                  <MenuItem
-                    tone="danger"
-                    onClick={() => {
-                      setHeaderMenuOpen(false);
-                      void clearChat();
-                    }}
-                  >
-                    <Trash2 size={15} strokeWidth={1.75} />
-                    Clear this chat
-                  </MenuItem>
-                </Menu>
-              </>
-            )}
-          </div>
-        </div>
-      </div>
-
-      {/* Phone: the chat's actions, rendered into the workspace top bar. */}
-      {mobileSlot &&
-        createPortal(
-          <div className="relative md:hidden">
-            <button
-              type="button"
-              title="Chat actions"
-              aria-label="Chat actions"
-              aria-haspopup="menu"
-              aria-expanded={mobileMenuOpen}
-              onClick={() => setMobileMenuOpen((v) => !v)}
-              className={headerIconButton}
-            >
-              <MoreHorizontal size={18} />
-              {threadsAttention && (
-                <span
-                  aria-hidden
-                  className={cn('absolute right-2.5 top-2.5 size-2 rounded-full ring-2 ring-surface', ATTENTION_DOT_CLASS[threadsAttention])}
-                />
-              )}
-            </button>
-            {mobileMenuOpen && (
-              <>
-                <div className="fixed inset-0 z-40" onClick={() => setMobileMenuOpen(false)} />
-                <Menu className="absolute right-0 top-full z-50 mt-1 w-60">
-                  <MenuItem className="min-h-11" onClick={() => { setMobileMenuOpen(false); onNewChat(); }}>
-                    <SquarePen size={16} strokeWidth={1.75} className="text-muted" />
-                    New chat
-                  </MenuItem>
-                  <MenuItem className="min-h-11" onClick={() => { setMobileMenuOpen(false); onOpenThreads(); }}>
-                    <PanelLeft size={16} className="text-muted" />
-                    All chats
-                  </MenuItem>
-                  <MenuItem className="min-h-11" onClick={() => { setMobileMenuOpen(false); setShowSettings(true); }}>
-                    <Settings2 size={16} strokeWidth={1.75} className="text-muted" />
-                    Usage and settings
-                  </MenuItem>
-                  <MenuSeparator />
-                  <MenuItem tone="danger" className="min-h-11" onClick={() => { setMobileMenuOpen(false); void clearChat(); }}>
-                    <Trash2 size={16} strokeWidth={1.75} />
-                    Clear this chat
-                  </MenuItem>
-                </Menu>
-              </>
-            )}
-          </div>,
-          mobileSlot,
-        )}
+      <ThreadHeader
+        projectName={projectName}
+        viewerIds={viewerIds}
+        people={people}
+        threadsAttention={threadsAttention}
+        onOpenThreads={onOpenThreads}
+        onNewChat={onNewChat}
+        onOpenSettings={() => setShowSettings(true)}
+        onClearChat={() => void clearChat()}
+      />
 
       {/* The backend banner appears only when something needs attention
           (missing credentials, a plan that can't run this model). When all is
@@ -2290,326 +1921,65 @@ function AgentThreadPanel({
         // A short fade under the header, so a line scrolled half out of view is never cut off hard.
         className="modern-scrollbar min-w-0 flex-1 space-y-3 overflow-y-auto overflow-x-hidden px-1.5 py-3 [mask-image:linear-gradient(to_bottom,transparent_0,black_18px)]"
       >
-        {messages.map((m, idx) => {
-          const mySeg = segmentByMessageIdRef.current.get(m.id) ?? currentSegmentId ?? null;
-          const prevSeg = idx > 0
-            ? (segmentByMessageIdRef.current.get(messages[idx - 1].id) ?? currentSegmentId ?? null)
-            : null;
-          const showSegmentDivider = idx > 0 && mySeg && prevSeg && mySeg !== prevSeg;
-          const isOlderSegment = Boolean(currentSegmentId && mySeg && mySeg !== currentSegmentId);
-          const dividerEl = showSegmentDivider ? (
-            <div key={`seg-${idx}`} className="flex items-center gap-2 px-2 py-1 text-[11px] uppercase tracking-wider text-muted">
-              <div className="flex-1 h-px bg-border" />
-              <span>{mySeg === currentSegmentId ? 'New conversation' : 'Previous conversation'}</span>
-              <div className="flex-1 h-px bg-border" />
-            </div>
-          ) : null;
-          const olderClass = isOlderSegment ? 'opacity-60' : '';
-          // Subagent timelines arrive as `data-claude-code-subagent` parts
-          // keyed by their parent Task tool-use id. Collect them so we can nest
-          // each one under its Task step (rendered separately, not in the
-          // main part flow).
-          const subagentStepsByParent = new Map<string, SubagentStep[]>();
-          for (const part of m.parts) {
-            if (part.type === 'data-claude-code-subagent') {
-              const d = (part as { data?: { parentToolUseId?: string; steps?: SubagentStep[] } }).data;
-              if (d?.parentToolUseId) subagentStepsByParent.set(d.parentToolUseId, d.steps ?? []);
+        <MessageTimeline
+          messages={messages}
+          projectId={projectId}
+          currentSegmentId={currentSegmentId}
+          segmentOf={(id) => segmentByMessageIdRef.current.get(id)}
+          me={me}
+          people={people}
+          busy={isAgentWorking || Boolean(liveTurnId)}
+          progress={progress}
+          onOpenImage={setLightboxSrc}
+          undo={{ undoingTurnId, disabledReason: undoDisabledReason, onUndo: (turnId, later) => void undoTurn(turnId, later) }}
+        />
+
+        {/* One lane for everything that needs attention about this chat. */}
+        {undo && !isAgentWorking && (
+          <Banner
+            tone="info"
+            title={
+              undo.userId === me || !people[undo.userId]
+                ? 'Turn undone. The project\'s files are back to how they were before it.'
+                : `${people[undo.userId].name} undid a turn. The project\'s files are back to how they were before it.`
             }
-          }
-          const filteredParts = m.parts.filter(part => {
-            if (isToolUIPart(part) && getToolName(part) === 'endTurn') return false;
-            // Subagent data parts are rendered nested under their Task step, not
-            // inline — drop them from the main timeline flow.
-            if (part.type === 'data-claude-code-subagent') return false;
-            // Skip whitespace-only text parts — they would break up consecutive tool groups
-            if (part.type === 'text' && !part.text.trim()) return false;
-            return true;
-          });
-          const hasTools = filteredParts.some(p => isToolUIPart(p));
-
-          // User messages or assistant messages with no tools — no timeline
-          if (m.role === 'user' || !hasTools) {
-            // System-note messages (the bookkeeping note inserted on GitHub link
-            // and any similar future signals) render as a subtle chip, not a
-            // normal user bubble. Detection is by text prefix to keep the chat
-            // route unchanged.
-            const firstText = filteredParts.find(p => p.type === 'text') as { type: 'text'; text: string } | undefined;
-            const isSystemNote =
-              m.role === 'user'
-              && firstText
-              && firstText.text.trimStart().startsWith('[system-note]');
-            if (isSystemNote) {
-              return (
-                <Fragment key={m.id}>
-                  {dividerEl}
-                  <div className={cn('rounded-lg border border-border/60 bg-elevated/40 px-2.5 py-1.5 text-[11px] text-muted', olderClass)}>
-                    {firstText.text.replace(/^\s*\[system-note\]\s*/, '')}
-                  </div>
-                </Fragment>
-              );
+            actions={
+              <BannerAction onClick={() => void redoUndo()} disabled={redoing || Boolean(undoDisabledReason)} title={undoDisabledReason ?? undefined}>
+                {redoing ? 'Redoing…' : 'Redo'}
+              </BannerAction>
             }
-            // Shared threads: label prompts written by another member.
-            const authorId = m.role === 'user' ? (m as { userId?: string | null }).userId ?? null : null;
-            const otherAuthor = authorId && me && authorId !== me ? people[authorId] ?? { name: 'A member', initials: '?' } : null;
-            return (
-              <Fragment key={m.id}>
-                {dividerEl}
-                {otherAuthor && (
-                  <div className={cn('-mb-1.5 flex items-center gap-1.5 px-1 text-[11px] text-muted', olderClass)}>
-                    <span className="flex size-4 items-center justify-center rounded-full bg-soft text-[11px] font-semibold text-fg">
-                      {otherAuthor.initials}
-                    </span>
-                    {otherAuthor.name}
-                  </div>
-                )}
-                <div className={cn('min-w-0 max-w-full overflow-hidden break-words text-base leading-[1.6] [overflow-wrap:anywhere]', m.role === 'user' ? 'rounded-xl border border-border bg-elevated px-3.5 py-2.5' : 'px-1 py-1', olderClass)}>
-                {filteredParts.map((part, i) => {
-                  if (part.type === 'text') return <Markdown key={i} content={part.text} />;
-                  if (part.type === 'reasoning') {
-                    const rp = part as { type: 'reasoning'; text: string; state?: 'streaming' | 'done' };
-                    return <ThinkingBlock key={i} content={rp.text} state={rp.state} />;
-                  }
-                  if (part.type === 'file' && 'mediaType' in part && typeof part.mediaType === 'string' && part.mediaType.startsWith('image/') && 'url' in part && typeof part.url === 'string') {
-                    return (
-                      <button
-                        key={i}
-                        type="button"
-                        onClick={() => setLightboxSrc(part.url as string)}
-                        className="inline-block rounded-lg overflow-hidden border border-border mt-1 hover:opacity-90 transition-opacity"
-                      >
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img src={part.url as string} alt={'filename' in part && typeof part.filename === 'string' ? part.filename : ''} className="w-16 h-16 object-cover" crossOrigin="anonymous" />
-                      </button>
-                    );
-                  }
-                  return null;
-                })}
-                </div>
-              </Fragment>
-            );
-          }
-
-          // Assistant message with tools — grouped timeline segments
-          // Group consecutive tool calls vs content
-          const partGroups: Array<{ type: 'tools' | 'content'; items: Array<{ part: (typeof filteredParts)[number]; idx: number }> }> = [];
-          for (let pi = 0; pi < filteredParts.length; pi++) {
-            const part = filteredParts[pi];
-            const gType = isToolUIPart(part) ? 'tools' as const : 'content' as const;
-            const last = partGroups[partGroups.length - 1];
-            if (last?.type === gType) last.items.push({ part, idx: pi });
-            else partGroups.push({ type: gType, items: [{ part, idx: pi }] });
-          }
-
-          // Compute the timeline span: from first tool group to last tool group
-          // Everything between them (including content) is connected by a single line
-          const firstToolIdx = partGroups.findIndex(g => g.type === 'tools');
-          let lastToolIdx = 0;
-          for (let gi = partGroups.length - 1; gi >= 0; gi--) {
-            if (partGroups[gi].type === 'tools') { lastToolIdx = gi; break; }
-          }
-          const preTimeline  = partGroups.slice(0, firstToolIdx);
-          const timeline     = partGroups.slice(firstToolIdx, lastToolIdx + 1);
-          const postTimeline = partGroups.slice(lastToolIdx + 1);
-
-          const renderContentGroup = (group: typeof partGroups[number], key: string) =>
-            group.items.map(({ part, idx }) => {
-              if (part.type === 'text') return <Markdown key={`${key}-${idx}`} content={part.text} />;
-              if (part.type === 'reasoning') {
-                const rp = part as { type: 'reasoning'; text: string; state?: 'streaming' | 'done' };
-                return <ThinkingBlock key={`${key}-${idx}`} content={rp.text} state={rp.state} />;
-              }
-              return null;
-            });
-
-          return (
-            <Fragment key={m.id}>
-              {dividerEl}
-              <div className={cn('min-w-0 max-w-full overflow-hidden break-words px-1 py-1 text-base leading-[1.6] [overflow-wrap:anywhere]', olderClass)}>
-              {/* Content before the first tool call */}
-              {preTimeline.map((group, gi) => (
-                <div key={`pre-${gi}`}>{renderContentGroup(group, `pre-${gi}`)}</div>
-              ))}
-
-              {/* Single continuous timeline from first → last tool call */}
-              <div className="relative">
-                {/* One line spanning the full timeline height */}
-                <div className="absolute left-[6px] top-[14px] bottom-0 w-px bg-border" />
-
-                {timeline.map((group, ti) => {
-                  const isLastInTimeline = ti === timeline.length - 1;
-                  if (group.type === 'tools') {
-                    return (
-                      <div key={`tl-${ti}`} className={isLastInTimeline ? 'pb-2' : ''}>
-                        {group.items.map(({ part, idx }) => {
-                          if (!isToolUIPart(part)) return null;
-                          const toolName = getToolName(part);
-
-                          // askQuestion: render inline QuestionPrompt instead of the
-                          // generic ToolStep. The input carries the questions array; we
-                          // POST the user's pick to /chat/questions/answer keyed on
-                          // the tool's call id, which unblocks the server-side execute.
-                          // Claude Code wraps MCP tools with `mcp__botflow__` prefix
-                          // and uses snake_case for the tool name.
-                          if (
-                            toolName === 'askQuestion'
-                            || toolName === 'ask_question'
-                            || toolName === 'mcp__botflow__ask_question'
-                            || toolName === 'AskUserQuestion'
-                          ) {
-                            const tc = part as { toolCallId?: string; state?: string; input?: { questions?: QuestionConfig[] }; output?: unknown };
-                            const qs = (tc.input?.questions ?? []) as QuestionConfig[];
-                            const callId = tc.toolCallId ?? `${m.id}-${idx}`;
-                            const isPending = tc.state === 'input-streaming' || tc.state === 'input-available';
-                            const isDone = tc.state === 'output-available';
-                            // Derive a collapsed-summary answer payload from the tool output
-                            const summaryAnswer: QuestionAnswerPayload | undefined = (() => {
-                              // A tool error here means the question was dismissed or timed
-                              // out (Claude Code's native AskUserQuestion resolves the
-                              // dismiss path as a denied/errored call).
-                              if (tc.state === 'output-error') return { kind: 'skip' };
-                              if (!isDone) return undefined;
-                              const o = tc.output as { answered?: boolean; selectedIds?: string[]; selectedLabels?: string[]; customText?: string | null; dismissed?: boolean } | null;
-                              if (!o) return undefined;
-                              if (o.dismissed || o.answered === false) return { kind: 'skip' };
-                              return {
-                                kind: qs[0]?.multiSelect ? 'multi' : 'single',
-                                selectedIds: o.selectedIds ?? [],
-                                text: o.customText ?? undefined,
-                              };
-                            })();
-                            return (
-                              // `relative z-10` lifts the card above the
-                              // absolutely-positioned timeline rail so the
-                              // card's opaque background masks the line
-                              // within its own bounds. The line still
-                              // continues above and below the card,
-                              // connecting it to neighboring tool steps.
-                              <div key={idx} className="relative z-10 my-2">
-                                <QuestionPrompt
-                                  questions={qs}
-                                  output={summaryAnswer}
-                                  disabled={!isPending}
-                                  onSubmit={async (answer) => {
-                                    // Look up selected labels from the active (first) question.
-                                    const activeQ = qs[0];
-                                    const labels = (answer.selectedIds ?? [])
-                                      .map((id) => activeQ?.options.find(o => o.id === id)?.label)
-                                      .filter((l): l is string => Boolean(l));
-                                    await fetch(`/api/projects/${encodeURIComponent(projectId)}/chat/questions/answer`, {
-                                      method: 'POST',
-                                      headers: { 'Content-Type': 'application/json' },
-                                      body: JSON.stringify({
-                                        toolCallId: callId,
-                                        selectedIds: answer.selectedIds ?? [],
-                                        selectedLabels: labels,
-                                        text: answer.text,
-                                      }),
-                                    });
-                                  }}
-                                  onSkip={async () => {
-                                    await fetch(`/api/projects/${encodeURIComponent(projectId)}/chat/questions/answer`, {
-                                      method: 'POST',
-                                      headers: { 'Content-Type': 'application/json' },
-                                      body: JSON.stringify({ toolCallId: callId, dismissed: true }),
-                                    });
-                                  }}
-                                />
-                              </div>
-                            );
-                          }
-
-                          // Task subagent: render the standard step plus the
-                          // subagent's nested inner timeline beneath it.
-                          if (toolName === 'task') {
-                            const tc = part as { toolCallId?: string; input?: { description?: string; subagent_type?: string; prompt?: string } };
-                            const steps = tc.toolCallId ? subagentStepsByParent.get(tc.toolCallId) : undefined;
-                            const desc = tc.input?.description?.trim();
-                            const subType = tc.input?.subagent_type?.trim();
-                            const label = [subType, desc].filter(Boolean).join(': ') || undefined;
-                            return (
-                              <Fragment key={idx}>
-                                <ToolStep
-                                  toolName={label ? `task — ${label}` : 'task'}
-                                  state={part.state}
-                                  content={
-                                    <pre className="text-xs overflow-auto bg-surface p-2 rounded border border-border">
-                                      {JSON.stringify('input' in part ? part.input : part, null, 2)}
-                                    </pre>
-                                  }
-                                />
-                                {steps && <SubagentCard steps={steps} label={label} />}
-                              </Fragment>
-                            );
-                          }
-
-                          return (
-                            <ToolStep
-                              key={idx}
-                              toolName={toolName}
-                              state={part.state}
-                              content={
-                                <pre className="text-xs overflow-auto bg-surface p-2 rounded border border-border">
-                                  {JSON.stringify('input' in part ? part.input : part, null, 2)}
-                                </pre>
-                              }
-                            />
-                          );
-                        })}
-                      </div>
-                    );
-                  }
-                  // Content between tool groups — indented to sit beside the line
-                  return (
-                    <div key={`tl-${ti}`} className="pl-6 py-1">
-                      {renderContentGroup(group, `tl-${ti}`)}
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* Content after the last tool call — full width, no line */}
-              {postTimeline.map((group, gi) => (
-                <div key={`post-${gi}`}>{renderContentGroup(group, `post-${gi}`)}</div>
-              ))}
-              </div>
-            </Fragment>
-          );
-        })}
-
-        {/* Error banner */}
-        {renderError()}
-
-        {/* Lazy completion warning */}
-        {showCompletionWarning && !isAgentWorking && !agentError && (
-          <div className="flex items-center gap-2.5 rounded-lg border border-warning-border bg-warning-soft px-3 py-2.5 text-warning">
-            <AlertCircle size={14} className="shrink-0" />
-            <p className="flex-1 text-[13px] leading-relaxed text-fg">The agent may have stopped early.</p>
-            <button
-              type="button"
-              onClick={handleReprompt}
-              className="shrink-0 rounded-sm text-[13px] font-medium text-fg underline decoration-border-strong underline-offset-4 hover:decoration-fg"
-            >
-              Ask it to continue
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowCompletionWarning(false)}
-              className="shrink-0 rounded text-muted transition-colors hover:text-fg"
-              aria-label="Dismiss"
-            >
-              <IconX size={13} />
-            </button>
-          </div>
+          >
+            {undo.promptText && !undo.promptText.trimStart().startsWith('[system-note]')
+              ? `“${undo.promptText.length > 90 ? `${undo.promptText.slice(0, 90)}…` : undo.promptText}”`
+              : null}
+          </Banner>
         )}
 
-        {/* Persistent thinking indicator */}
-        {isAgentWorking && (
-          <div className="flex items-center gap-2 px-1 py-2">
-            <Loader2 size={14} className="animate-spin text-muted" />
-            <span className="text-[13px] text-muted">Working…</span>
-          </div>
+        {shownFailure && (
+          <FailureBanner
+            failure={shownFailure}
+            resumeAt={scheduledResume}
+            onRetry={retryLastMessage}
+            onResumeAtReset={(resetAt) => void resumeAtReset(resetAt)}
+            onNewChat={onNewChat}
+            onOpenSettings={() => setShowSettings(true)}
+            onDismiss={() => {
+              setAgentError(null);
+              if (tailFailure) setDismissedFailure(tailFailure.id);
+            }}
+          />
         )}
 
+        {showCompletionWarning && !isAgentWorking && !shownFailure && (
+          <Banner
+            tone="warning"
+            title="The agent may have stopped early."
+            actions={<BannerAction onClick={handleReprompt}>Ask it to continue</BannerAction>}
+            onDismiss={() => setShowCompletionWarning(false)}
+          />
+        )}
+
+        {isAgentWorking && <StatusLine status={agentStatus} preStreamPhase={preStreamPhase} />}
       </div>
 
       {/* Compound input card */}
@@ -2629,45 +1999,15 @@ function AgentThreadPanel({
         )}
 
         {/* Inset top — this thread's queue (shared by all members) */}
-        {queue.length > 0 && (
-          <div className="space-y-1 border-b border-border px-3 py-2">
-            {queue.map((q) => {
-              const author = people[q.userId];
-              const mine = q.userId === me;
-              return (
-                <div key={q.id} className="flex items-center gap-2 text-xs">
-                  <span
-                    className="flex size-4 shrink-0 items-center justify-center rounded-full bg-soft text-[11px] font-semibold text-fg"
-                    title={mine ? 'You' : author?.name}
-                  >
-                    {mine ? <ListPlus size={9} /> : author?.initials ?? '?'}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate">
-                    {q.status === 'failed' ? (
-                      <span className="text-danger">Couldn&apos;t start: {q.error ?? 'unknown error'}</span>
-                    ) : (
-                      <>
-                        <span className="text-muted">{q.status === 'claimed' ? 'Starting…' : 'Queued'}</span>{' '}
-                        <span className="text-fg/90">{q.text || (q.hasImages ? 'Image' : '')}</span>
-                      </>
-                    )}
-                  </span>
-                  {q.status !== 'claimed' && (
-                    <button
-                      type="button"
-                      onClick={() => void removeQueued(q.id)}
-                      className="flex size-5 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-soft hover:text-fg"
-                      title="Remove from queue"
-                      aria-label="Remove from queue"
-                    >
-                      <IconX size={11} />
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
+        <QueueList
+          queue={queue}
+          steers={pendingSteers}
+          people={people}
+          me={me}
+          canSendNow={canSteer}
+          onRemove={(id) => void removeQueued(id)}
+          onSendNow={(item) => void sendQueuedNow(item)}
+        />
 
         {/* Textarea */}
         <div data-state="closed" style={{ cursor: 'text' }} className="px-3 pt-2.5">
@@ -2684,64 +2024,26 @@ function AgentThreadPanel({
           </div>
         </div>
 
-        {/* Image thumbnail strip */}
-        {pendingImages.length > 0 && (
-          <div className="flex overflow-x-auto px-4 pb-1 gap-2 modern-scrollbar">
-            {pendingImages.map(img => (
-              <div key={img.id} className="relative group shrink-0">
-                <div className="w-12 h-12 rounded-lg border border-border overflow-hidden bg-soft flex items-center justify-center">
-                  {img.uploading ? (
-                    <>
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={img.localUrl} alt="" className="w-full h-full object-cover opacity-50" />
-                      <div className="absolute inset-0 flex items-center justify-center">
-                        <Loader2 size={16} className="animate-spin text-accent" />
-                      </div>
-                    </>
-                  ) : img.error ? (
-                    <>
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={img.localUrl} alt="" className="w-full h-full object-cover opacity-30" />
-                      <div className="absolute inset-0 flex items-center justify-center">
-                        <AlertCircle size={16} className="text-danger" />
-                      </div>
-                    </>
-                  ) : (
-                    /* eslint-disable-next-line @next/next/no-img-element */
-                    <img src={img.localUrl} alt={img.file.name} className="w-full h-full object-cover" />
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => handleRemoveImage(img.id)}
-                  className="tap-44 absolute -top-1.5 -right-1.5 flex items-center justify-center size-4 rounded-full bg-surface border border-border text-muted hover:text-foreground opacity-0 group-hover:opacity-100 transition-opacity pointer-coarse:size-5 pointer-coarse:opacity-100"
-                  aria-label="Remove image"
-                >
-                  <IconX size={10} />
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
+        <ImageStrip images={pendingImages} onRemove={images.removeImage} />
 
         {/* Buttons row */}
         <div className="flex items-center gap-1 px-3 pb-2.5">
           <input
-            ref={fileInputRef}
+            ref={images.fileInputRef}
             id="file-upload"
             className="hidden"
             accept="image/jpeg,.jpg,.jpeg,image/png,.png,image/webp,.webp"
             multiple
             tabIndex={-1}
             type="file"
-            onChange={handleFileSelect}
+            onChange={images.handleFileSelect}
           />
 
           {/* Attach image button */}
           {modelSupportsImages(model) && (
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => images.fileInputRef.current?.click()}
               className="flex size-11 items-center justify-center rounded-md text-muted transition-colors hover:bg-elevated hover:text-fg md:size-7"
               title="Attach image"
               aria-label="Attach image"
@@ -2756,13 +2058,13 @@ function AgentThreadPanel({
           {isSwift && modelSupportsImages(model) && (
             <button
               type="button"
-              onClick={handleCaptureSimShot}
-              disabled={!simShotAvailable || capturingSimShot}
+              onClick={images.captureSimShot}
+              disabled={!images.simShotAvailable || images.capturingSimShot}
               className="flex size-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-elevated hover:text-fg disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted"
-              title={simShotAvailable ? 'Attach a screenshot of the simulator' : 'Start the simulator to attach a screenshot'}
+              title={images.simShotAvailable ? 'Attach a screenshot of the simulator' : 'Start the simulator to attach a screenshot'}
               aria-label="Attach simulator screenshot"
             >
-              {capturingSimShot ? <Loader2 size={16} className="animate-spin" /> : <Smartphone size={16} />}
+              {images.capturingSimShot ? <Loader2 size={16} className="animate-spin" /> : <Smartphone size={16} />}
             </button>
           )}
 
@@ -2817,13 +2119,26 @@ function AgentThreadPanel({
               leading={<BackendGlyphInfo backend={agentBackend} tooltipPlacement="above-end" />}
             />
             <div className="flex items-center gap-1">
+              {(isAgentWorking || liveTurnId) && input.trim() && canSteer && pendingImages.length === 0 && (
+                /* Send into the running turn: the agent reads it at its next step. */
+                <button
+                  id="chatinput-send-now-button"
+                  type="button"
+                  onClick={() => void submitMessage('steer')}
+                  className="flex size-11 items-center justify-center rounded-full border border-border text-fg transition-colors hover:bg-elevated md:size-7"
+                  title="Send now — the agent reads it at its next step, without waiting for the turn to end"
+                  aria-label="Send now"
+                >
+                  <Zap size={13} />
+                </button>
+              )}
               {(isAgentWorking || liveTurnId) && input.trim() ? (
                 /* Queue button: shown when agent is working AND user has typed something */
                 <button
                   id="chatinput-queue-button"
                   type="submit"
                   className="flex size-11 items-center justify-center rounded-full bg-fg bg-linear-to-b from-white/[0.09] to-white/0 inset-shadow-bevel-ink text-bg md:size-7 transition-opacity duration-150 ease-out hover:opacity-85"
-                  title="Queue message"
+                  title="Queue — it starts when the agent finishes this turn"
                   aria-label="Queue message"
                 >
                   <ListPlus size={16} />
@@ -2895,82 +2210,13 @@ function AgentThreadPanel({
           </div>
         </div>
 
-        {/* Inset bottom — the two things that run out, each with its name:
-            this conversation's context on the left, the allowance the turn
-            draws on (Claude plan or Botflow credits) on the right. */}
-        {(() => {
-          const showContext = displayedTokens > 0 || isCompacting;
-          const showClaudePlan = Boolean(usesClaudePlan && claudePlanUsage);
-          const session = claudePlanUsage?.fiveHour ?? null;
-          const week = claudePlanUsage?.sevenDay ?? null;
-          // The label names whichever limit is closest to running out.
-          const usage: { label: string; pct: number } | null = showClaudePlan
-            ? (session ?? 0) >= (week ?? 0)
-              ? { label: 'Claude session', pct: session ?? 0 }
-              : { label: 'Claude week', pct: week ?? 0 }
-            : creditPct !== null
-              ? { label: 'Weekly credits', pct: creditPct }
-              : null;
-          if (!showContext && !usage) return null;
-          return (
-            // A container: in a narrow chat column the bar steps aside so the two
-            // figures stay on one line (and they wrap, never overlap, if even that is too wide).
-            <div className="@container flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-border px-3.5 py-2 text-xs tabular-nums">
-              {showContext ? (
-                <div
-                  className="flex flex-1 cursor-help items-center gap-2.5"
-                  aria-label="Context window used"
-                  title="Context window used vs. total — how much of the model's memory this conversation is using. Older messages are auto-summarized as it fills up."
-                >
-                  <div className="hidden h-1 min-w-6 flex-1 overflow-hidden rounded-full bg-soft @[20rem]:block">
-                    <div
-                      className={cn(
-                        'h-full rounded-full transition-all duration-300',
-                        isCompacting ? 'animate-pulse bg-fg/40' : tokenBarColor,
-                      )}
-                      style={{ width: `${Math.min(tokenRatio * 100, 100)}%` }}
-                    />
-                  </div>
-                  <span className={cn(
-                    'whitespace-nowrap',
-                    isCompacting ? 'text-muted' :
-                    tokenRatio >= 0.9 ? 'text-danger' : tokenRatio >= 0.7 ? 'text-warning' : 'text-muted'
-                  )}>
-                    {isCompacting
-                      ? 'Compacting…'
-                      : `Context ${formatTokenCount(displayedTokens)} / ${formatTokenCount(maxTokens)}`}
-                  </span>
-                </div>
-              ) : (
-                <span className="flex-1" />
-              )}
-              {usage && (
-                <GaugeWithTooltip
-                  label={showClaudePlan ? 'Running on your Claude subscription' : 'Usage — Botflow credits'}
-                  lines={[
-                    ...(showClaudePlan
-                      ? [
-                          ...(session !== null ? [`Claude session (5h): ${session}% used`] : []),
-                          ...(week !== null ? [`Claude week (7d): ${week}% used`] : []),
-                        ]
-                      : []),
-                    ...(creditPct !== null ? [`Botflow credits this week: ${Math.round(creditPct)}% used`] : []),
-                  ]}
-                >
-                  <span
-                    className={cn(
-                      'cursor-help whitespace-nowrap',
-                      showContext && 'min-[380px]:border-l min-[380px]:border-border min-[380px]:pl-3',
-                      usage.pct >= 80 ? 'text-danger' : usage.pct >= 60 ? 'text-warning' : 'text-muted',
-                    )}
-                  >
-                    {usage.label} {Math.round(usage.pct)}% used
-                  </span>
-                </GaugeWithTooltip>
-              )}
-            </div>
-          );
-        })()}
+        <UsageFooter
+          contextTokens={displayedTokens}
+          maxTokens={maxTokens}
+          compacting={isCompacting}
+          claudePlan={usesClaudePlan ? claudePlanUsage : null}
+          creditPct={creditPct}
+        />
       </form>
 
       {/* Portals render to document.body — skip during SSR. */}
@@ -3017,7 +2263,7 @@ function storeThread(projectId: string, threadId: string) {
 export function AgentPanel({ className, projectId, initialPrompt, platform = 'web' }: Props) {
   const { toast } = useToast();
   const [currentThreadId, setCurrentThreadId] = useState<string | null>(null);
-  const { threads, viewers, people, me, queue, error, refresh, create, update, remove } = useThreads(
+  const { threads, viewers, people, me, queue, undo, error, refresh, refreshSoon, create, update, remove } = useThreads(
     projectId,
     currentThreadId,
   );
@@ -3195,8 +2441,13 @@ export function AgentPanel({ className, projectId, initialPrompt, platform = 'we
           onOpenThreads={() => setSheetOpen(true)}
           onNewChat={() => void handleNewChat()}
           threadsAttention={attention}
-          onThreadChanged={() => void refresh()}
+          // The panel calls this right after it did something (sent, queued,
+          // stopped, undid), so follow up quickly.
+          onThreadChanged={() => void refreshSoon()}
           liveTurnId={currentThread?.liveTurnId ?? null}
+          liveBackend={currentThread?.liveBackend ?? null}
+          liveTurnUserId={currentThread?.liveTurnUserId ?? null}
+          undo={undo}
           lastTurnEndedAt={currentThread?.lastTurnEndedAt ?? null}
           queue={queue}
           people={people}

@@ -38,6 +38,7 @@ import {
 } from "@/lib/vercel-sandbox";
 import {
   MODEL_CONFIGS,
+  PROVIDER_DISPLAY_NAME,
 } from "@/lib/agent/models";
 import {
   getUserTier,
@@ -114,6 +115,7 @@ import {
   parseThreadBusy,
   threadAbortFile,
   threadPidFile,
+  threadSteerDir,
   turnEventFile,
 } from "@/lib/agent/claude-code/bridge-control";
 import {
@@ -148,6 +150,7 @@ import {
   fetchPromptImages,
   buildPriorConversationPreamble,
 } from "@/lib/agent/turn-input";
+import { clearStartupPhase, noteStartupPhase } from "@/lib/agent/startup-phase";
 import type { TurnStartContext, TurnStartResult } from "./types";
 import { acquireThreadSpawnLock, releaseThreadSpawnLock } from "./spawn-lock";
 import { wantsProgressBeacon } from "@/lib/native/agent-push";
@@ -287,7 +290,11 @@ export async function startOpenCodeTurn(ctx: TurnStartContext): Promise<TurnStar
   }
 
   // ── Sandbox setup (idempotent, fast on warm boots) ───────────────────────
-  const installResult = await ensureOpenCodeInstalled(projectId);
+  // The panel shows these steps while it waits for the stream (startup-phase.ts).
+  await noteStartupPhase(threadId, "sandbox");
+  const installResult = await ensureOpenCodeInstalled(projectId, {
+    onInstalling: () => noteStartupPhase(threadId, "installing"),
+  });
   if (!installResult.ok) {
     return { ok: false, response: jsonError(500, installResult.error) };
   }
@@ -420,6 +427,13 @@ export async function startOpenCodeTurn(ctx: TurnStartContext): Promise<TurnStar
     appendPromptPath,
     opencodeBin: paths.binPath,
     abortPath,
+    // Names this turn's workspace checkpoints (undo) and its summary.
+    turnId,
+    // Who pays, so a failure is worded for the right account.
+    context: {
+      provider: PROVIDER_DISPLAY_NAME[MODEL_CONFIGS[selectedModel].provider] ?? "The model provider",
+      billing: useCodex ? "chatgpt-plan" : credMode === "byok" ? "api-key" : "credits",
+    },
     // Proxied modes point the provider at /api/internal/llm-proxy with the
     // bfap_ token as the api key; codex-oauth mode omits this (auth.json
     // carries the real ChatGPT tokens — the documented exception).
@@ -508,6 +522,7 @@ export async function startOpenCodeTurn(ctx: TurnStartContext): Promise<TurnStar
   ]);
 
   // ── Spawn the bridge ────────────────────────────────────────────────────
+  await noteStartupPhase(threadId, "launching");
   const cmd = await sandbox.runCommand({
     cmd: "node",
     args: [paths.bridgePath],
@@ -516,6 +531,8 @@ export async function startOpenCodeTurn(ctx: TurnStartContext): Promise<TurnStar
       BOTFLOW_CONFIG_PATH: configPath,
       BOTFLOW_EVENT_FILE: eventFile,
       BOTFLOW_PID_FILE: threadPidFile(threadId),
+      // Messages sent into this turn while it runs land here (steer.ts).
+      BOTFLOW_STEER_DIR: threadSteerDir(threadId),
       BOTFLOW_API_BASE: origin,
       BOTFLOW_TURN_TOKEN: toolToken,
       ...((await wantsProgressBeacon(userId)) ? { BOTFLOW_PROGRESS_BEACON: "1" } : {}),
@@ -548,6 +565,8 @@ export async function startOpenCodeTurn(ctx: TurnStartContext): Promise<TurnStar
     ...(llmProxyToken ? { llmProxyToken } : {}),
   }).catch(() => {});
   await releaseThreadSpawnLock(threadId);
+  // From here the bridge reports its own steps on the stream.
+  await clearStartupPhase(threadId);
 
   // Thread bookkeeping: status/ordering, a title from the first prompt, and
   // the prompt itself saved server-side (attributed to its author).
@@ -623,10 +642,13 @@ export async function startOpenCodeTurn(ctx: TurnStartContext): Promise<TurnStar
               if (endedNormally) break;
             }
           } catch (err) {
-            translator.push({
+            // This viewer's pipe to the sandbox broke; the turn itself may be
+            // fine. Report it without closing the turn's open work (the
+            // client reattaches and rebuilds the message from the event file).
+            writer.write({
               type: "error",
-              error: err instanceof Error ? err.message : String(err),
-            });
+              errorText: err instanceof Error ? err.message : String(err),
+            } satisfies UIMessageChunk);
           } finally {
             translator.end();
             if (lastSessionIdSeen) {

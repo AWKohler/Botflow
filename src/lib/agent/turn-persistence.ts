@@ -12,14 +12,22 @@
  * POST stream, a reattach replay, this module — uses it, so the browser's own
  * save and the server's save upsert one row instead of creating duplicates.
  */
-import { createUIMessageStream, readUIMessageStream, type UIMessage } from "ai";
+import type { UIMessage } from "ai";
 import { getDb } from "@/db";
 import { chatMessages } from "@/db/schema";
-import { createTranslator, type BridgeEvent } from "./claude-code/translator";
-import { createOpenCodeTranslator, type OpenCodeBridgeEvent } from "./opencode/translator";
+import type { AgentFailure } from "./failures";
+import { parseEventLines, replayEvents } from "./replay";
+import { FAILURE_PART, type FailurePartData } from "./stream-parts";
 
 export function assistantMessageIdForTurn(turnId: string): string {
   return `turn-${turnId}`;
+}
+
+/** A message sent into the turn that the agent never read. */
+export interface UnsentSteer {
+  id: string;
+  text: string;
+  userId?: string;
 }
 
 export interface AssembledTurn {
@@ -29,9 +37,17 @@ export interface AssembledTurn {
   sessionId: string | null;
   /** Text of a bridge `error` event, if the turn ended in one. */
   errorText: string | null;
+  /** Why the turn failed, classified (null when it did not, or was stopped). */
+  failure: AgentFailure | null;
+  /** Steers that arrived too late; the caller queues them as normal messages. */
+  unsentSteers: UnsentSteer[];
 }
 
-/** Rebuild a turn's assistant message from its raw NDJSON event lines. */
+/**
+ * Rebuild a turn's assistant message from its raw NDJSON event lines. The
+ * turn is over when this runs, so anything it left open (a tool call that
+ * never returned) is closed as interrupted.
+ */
 export async function assembleTurnMessage(
   ndjson: string,
   backend: "claude-code" | "opencode",
@@ -40,45 +56,37 @@ export async function assembleTurnMessage(
   let sawEndTurn = false;
   let errorText: string | null = null;
   let sessionId: string | null = null;
-  const messageId = assistantMessageIdForTurn(turnId);
+  const unsentSteers: UnsentSteer[] = [];
 
-  const stream = createUIMessageStream<UIMessage>({
-    execute: ({ writer }) => {
-      const translator =
-        backend === "opencode"
-          ? createOpenCodeTranslator(writer, { messageId })
-          : createTranslator(writer, { messageId });
-      try {
-        for (const line of ndjson.split("\n")) {
-          if (!line.trim()) continue;
-          let event: BridgeEvent | OpenCodeBridgeEvent;
-          try {
-            event = JSON.parse(line) as BridgeEvent | OpenCodeBridgeEvent;
-          } catch {
-            continue; // torn final line on a killed bridge
-          }
-          if (event.type === "session_started") sessionId = event.sessionId;
-          (translator.push as (e: BridgeEvent | OpenCodeBridgeEvent) => void)(event);
-          if (event.type === "end_turn") {
-            sawEndTurn = true;
-            break;
-          }
-          if (event.type === "error") {
-            errorText = String((event as { error?: unknown }).error ?? "Agent error");
-            break;
-          }
-        }
-      } finally {
-        translator.end();
-      }
-    },
-  });
-
-  let message: UIMessage | null = null;
-  for await (const snapshot of readUIMessageStream<UIMessage>({ stream })) {
-    message = snapshot;
+  for (const event of parseEventLines(ndjson) as Array<{ type: string } & Record<string, unknown>>) {
+    if (event.type === "session_started" && typeof event.sessionId === "string") sessionId = event.sessionId;
+    if (event.type === "steer_unsent" && typeof event.id === "string" && typeof event.text === "string") {
+      unsentSteers.push({
+        id: event.id,
+        text: event.text,
+        ...(typeof event.userId === "string" ? { userId: event.userId } : {}),
+      });
+    }
+    if (event.type === "end_turn") {
+      sawEndTurn = true;
+      break;
+    }
+    if (event.type === "error") {
+      errorText = String(event.error ?? "Agent error");
+      break;
+    }
   }
-  return { message, sawEndTurn, sessionId, errorText };
+
+  const { message } = await replayEvents(ndjson, backend, turnId);
+  const failurePart = message?.parts.find((p) => p.type === FAILURE_PART) as { data?: FailurePartData } | undefined;
+  return {
+    message,
+    sawEndTurn,
+    sessionId,
+    errorText,
+    failure: failurePart?.data?.failure ?? null,
+    unsentSteers,
+  };
 }
 
 /** Upsert the assembled assistant message into the thread. */

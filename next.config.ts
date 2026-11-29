@@ -2,6 +2,10 @@ import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
   serverExternalPackages: ['@webcontainer/api'],
+  // The Replay backend reads recorded turns from disk (dev and previews only).
+  outputFileTracingIncludes: {
+    '/api/agent/replay': ['./src/lib/agent/__fixtures__/*.ndjson'],
+  },
   images: {
     remotePatterns: [
       {

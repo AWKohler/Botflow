@@ -49,9 +49,14 @@ import {
   buildClaudeCodeAppendPrompt,
 } from "@/lib/agent/claude-code/system-prompt";
 import {
+  getClaudeCodeResumeAt,
   getClaudeCodeSessionId,
   setClaudeCodeSessionId,
 } from "@/lib/agent/claude-code/session-store";
+import {
+  clearStartupPhase,
+  noteStartupPhase,
+} from "@/lib/agent/startup-phase";
 import {
   createTranslator,
   type BridgeEvent,
@@ -73,6 +78,7 @@ import {
   parseCapacityRefusal,
   parseThreadBusy,
   threadPidFile,
+  threadSteerDir,
   turnEventFile,
 } from "@/lib/agent/claude-code/bridge-control";
 import {
@@ -210,7 +216,11 @@ export async function startClaudeCodeTurn(ctx: TurnStartContext): Promise<TurnSt
   });
 
   // ── Sandbox setup (idempotent, fast on warm boots) ───────────────────────
-  const installResult = await ensureClaudeInstalled(projectId);
+  // The panel shows these steps while it waits for the stream (startup-phase.ts).
+  await noteStartupPhase(threadId, "sandbox");
+  const installResult = await ensureClaudeInstalled(projectId, {
+    onInstalling: () => noteStartupPhase(threadId, "installing"),
+  });
   if (!installResult.ok) {
     return { ok: false, response: jsonError(500, installResult.error) };
   }
@@ -219,6 +229,8 @@ export async function startClaudeCodeTurn(ctx: TurnStartContext): Promise<TurnSt
 
   // ── Build the bridge config and drop it as a file in the sandbox ─────────
   const sessionId = await getClaudeCodeSessionId(threadId);
+  // Set by a rewind: resume the session at that earlier entry, not its end.
+  const resumeSessionAt = sessionId ? await getClaudeCodeResumeAt(threadId).catch(() => null) : null;
   const segmentId = await ensureThreadSegment(thread);
   // Convex-specific tools/prompt gate on this — MuhKoo has a backend but no
   // Convex deploy/logs/table tools (mirrors projectUsesConvex).
@@ -256,6 +268,11 @@ export async function startClaudeCodeTurn(ctx: TurnStartContext): Promise<TurnSt
     prompt,
     ...(images.length ? { images } : {}),
     ...(sessionId ? { sessionId } : {}),
+    ...(resumeSessionAt ? { resumeSessionAt } : {}),
+    // Names this turn's workspace checkpoints (undo) and its summary.
+    turnId,
+    // Who pays, so a failure is worded for the right account.
+    context: { provider: "Anthropic", billing: oauthToken ? "claude-plan" : "api-key" },
     model: MODEL_CONFIGS[selectedModel].apiModelId,
     ...(MODEL_CONFIGS[selectedModel].effort ? { effort: MODEL_CONFIGS[selectedModel].effort } : {}),
     cwd: "/vercel/sandbox",
@@ -333,6 +350,8 @@ export async function startClaudeCodeTurn(ctx: TurnStartContext): Promise<TurnSt
     BOTFLOW_CONFIG_PATH: configPath,
     BOTFLOW_EVENT_FILE: eventFile,
     BOTFLOW_PID_FILE: threadPidFile(threadId),
+    // Messages sent into this turn while it runs land here (steer.ts).
+    BOTFLOW_STEER_DIR: threadSteerDir(threadId),
     BOTFLOW_API_BASE: origin,
     BOTFLOW_TOOL_TOKEN: toolToken,
     BOTFLOW_TURN_TOKEN: toolToken,
@@ -364,6 +383,7 @@ export async function startClaudeCodeTurn(ctx: TurnStartContext): Promise<TurnSt
   }
 
   const paths = await resolveSandboxPaths(projectId);
+  await noteStartupPhase(threadId, "launching");
   const cmd = await sandbox.runCommand({
     cmd: "node",
     args: [paths.bridgePath],
@@ -388,6 +408,8 @@ export async function startClaudeCodeTurn(ctx: TurnStartContext): Promise<TurnSt
     llmProxyToken,
   }).catch(() => {});
   await releaseThreadSpawnLock(threadId);
+  // From here the bridge reports its own steps on the stream.
+  await clearStartupPhase(threadId);
 
   // Thread bookkeeping: status/ordering, a title from the first prompt, and
   // the prompt itself saved server-side (attributed to its author).
@@ -463,10 +485,13 @@ export async function startClaudeCodeTurn(ctx: TurnStartContext): Promise<TurnSt
               if (endedNormally) break;
             }
           } catch (err) {
-            translator.push({
+            // This viewer's pipe to the sandbox broke; the turn itself may be
+            // fine. Report it without closing the turn's open work (the
+            // client reattaches and rebuilds the message from the event file).
+            writer.write({
               type: "error",
-              error: err instanceof Error ? err.message : String(err),
-            });
+              errorText: err instanceof Error ? err.message : String(err),
+            } satisfies UIMessageChunk);
           } finally {
             translator.end();
             if (lastSessionIdSeen) {
