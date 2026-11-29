@@ -14,6 +14,9 @@ import { redis } from "@/lib/redis";
 // ("claude-code:session:<projectId>") are no longer read; a thread without a
 // session pointer starts fresh with the prior-conversation preamble.
 const KEY_PREFIX = "claude-code:thread-session:";
+// After a rewind, the thread's next turn resumes the session at an earlier
+// entry instead of at its end (the SDK's `resumeSessionAt`).
+const RESUME_AT_PREFIX = "claude-code:thread-resume-at:";
 const TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
 export async function getClaudeCodeSessionId(threadId: string): Promise<string | null> {
@@ -26,8 +29,28 @@ export async function setClaudeCodeSessionId(
   sessionId: string,
 ): Promise<void> {
   await redis.setex(`${KEY_PREFIX}${threadId}`, TTL_SECONDS, sessionId);
+  // The session reported back, so a pending resume point (set by a rewind)
+  // has been used: later turns resume at the session's end again.
+  await redis.del(`${RESUME_AT_PREFIX}${threadId}`);
 }
 
 export async function clearClaudeCodeSessionId(threadId: string): Promise<void> {
   await redis.del(`${KEY_PREFIX}${threadId}`);
+}
+
+/* ------------------------------ resume point ------------------------------ */
+
+// The resume point is consumed by the next turn: once its session reports
+// back (setClaudeCodeSessionId), it is cleared.
+export async function getClaudeCodeResumeAt(threadId: string): Promise<string | null> {
+  const value = await redis.get<string>(`${RESUME_AT_PREFIX}${threadId}`);
+  return value ?? null;
+}
+
+export async function setClaudeCodeResumeAt(threadId: string, entryId: string | null): Promise<void> {
+  if (!entryId) {
+    await redis.del(`${RESUME_AT_PREFIX}${threadId}`);
+    return;
+  }
+  await redis.setex(`${RESUME_AT_PREFIX}${threadId}`, TTL_SECONDS, entryId);
 }

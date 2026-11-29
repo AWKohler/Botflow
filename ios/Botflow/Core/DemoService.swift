@@ -18,7 +18,7 @@ final class DemoService: BotflowService, @unchecked Sendable {
             Project(id: "p-tidewater", name: "Tidewater Coffee", platform: "sandboxed-web", model: "claude-sonnet-5-5", backendType: "user", isPublic: false, lastOpened: ago(0.2), cloudflareDeploymentUrl: "https://tidewater-coffee.botflow.app"),
             Project(id: "p-ledger", name: "Pocket Ledger", platform: "swift", model: "claude-opus-5-5", backendType: "none", isPublic: false, lastOpened: ago(3)),
             Project(id: "p-harbor", name: "Harbor — crew scheduling", platform: "sandboxed-web", model: "claude-sonnet-5-5", backendType: "user", isPublic: true, publicSlug: "harbor", starCount: 12, lastOpened: ago(26), cloudflareDeploymentUrl: "https://harbor.botflow.app"),
-            Project(id: "p-trail", name: "Trailhead", platform: "swift", model: "gpt-6.1-sol", backendType: "none", isPublic: false, lastOpened: ago(50)),
+            Project(id: "p-trail", name: "Trailhead", platform: "swift", model: "gpt-6.2-sol", backendType: "none", isPublic: false, lastOpened: ago(50)),
             Project(id: "p-flowsync", name: "Flowsync", platform: "sandboxed-web", model: "gpt-6-luna", backendType: "none", isPublic: false, lastOpened: ago(96)),
             Project(id: "p-studio", name: "Studio Notes", platform: "sandboxed-web", model: "gpt-6-luna", backendType: "none", isPublic: false, lastOpened: ago(200), shared: true),
         ]
@@ -40,7 +40,7 @@ final class DemoService: BotflowService, @unchecked Sendable {
                 thread("t-shift", "Let managers drag shifts between crew members", "claude-sonnet-5-5", .idle, unread: true, hours: 26),
             ],
             "p-trail": [
-                thread("t-map", "Show nearby trails on a map with difficulty filters", "gpt-6.1-sol", .error, hours: 50),
+                thread("t-map", "Show nearby trails on a map with difficulty filters", "gpt-6.2-sol", .error, hours: 50),
             ],
             "p-flowsync": [thread("t-fs", "Add a testimonials grid and a demo call-to-action", "gpt-6-luna", .idle, hours: 96)],
             "p-studio": [thread("t-sn", "Markdown editor with live preview", "gpt-6-luna", .idle, hours: 200)],

@@ -116,6 +116,9 @@ export async function GET(req: NextRequest) {
         : createTranslator(writer, { messageId });
       let buffer = "";
       let sawEndTurn = false;
+      // The tail ran to its end, which only happens once the bridge has
+      // exited: the turn is over, whatever its last event was.
+      let bridgeExited = false;
 
       try {
         for await (const log of cmd.logs()) {
@@ -152,13 +155,16 @@ export async function GET(req: NextRequest) {
         // back to an auto-continue. NOTE: this code simply never runs when
         // THIS route is the thing that died — that's the correct outcome (the
         // turn may still be alive; the record must stay reattachable).
+        bridgeExited = true;
         if (sawEndTurn) {
           await markTurnEnded(projectId, threadId, turnId).catch(() => {});
         } else {
           await markTurnDead(projectId, threadId, turnId).catch(() => {});
         }
       } finally {
-        translator.end();
+        // A turn that is over leaves nothing open; a viewer that merely
+        // disconnected must not mark a still-running turn's tools as stopped.
+        translator.end({ turnOver: bridgeExited });
       }
     },
     onError: (err) => (err instanceof Error ? err.message : String(err)),

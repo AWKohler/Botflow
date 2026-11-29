@@ -2,6 +2,9 @@
 
 Status (2026-10-11): Phase 0 in PR #69 (`feat/retire-botflow-agent`). Phase 1 in PR #70 (`feat/agent-threads`, §11). Phase 2 built on `feat/shared-threads` (§12).
 
+How a turn is translated, rendered, steered and undone is covered in
+[agent integration](./agent-integration.md).
+
 Each project gets a ChatGPT/Claude-style list of agent threads in the agent
 panel. Each thread works like opening a new Claude Code or OpenCode terminal: it
 has its own conversation, its own model, and its own agent process in the

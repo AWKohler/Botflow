@@ -20,7 +20,7 @@ import { buildReadTurnScript, turnEventFile } from "@/lib/agent/claude-code/brid
 import { getTurnRecord, markTurnDead, markTurnEnded } from "@/lib/agent/claude-code/turn-registry";
 import { assembleTurnMessage, saveAssistantMessage } from "@/lib/agent/turn-persistence";
 import { getThread, noteTurnEnded } from "@/lib/agent/threads";
-import { drainThreadQueue } from "@/lib/agent/thread-queue";
+import { drainThreadQueue, enqueueMessage } from "@/lib/agent/thread-queue";
 import { setClaudeCodeSessionId } from "@/lib/agent/claude-code/session-store";
 import { setOpenCodeSessionId } from "@/lib/agent/opencode/session-store";
 import { enforce, identifierFor } from "@/lib/rate-limit";
@@ -67,9 +67,22 @@ export async function POST(req: Request) {
   }
 
   const backend = binding.backend ?? "claude-code";
-  const { message, sawEndTurn, sessionId, errorText } = await assembleTurnMessage(ndjson, backend, turnId);
+  const { message, sawEndTurn, sessionId, errorText, failure: classified, unsentSteers } =
+    await assembleTurnMessage(ndjson, backend, turnId);
   if (message && message.parts.length > 0) {
     await saveAssistantMessage(threadId, binding.segmentId ?? thread.currentSegmentId ?? null, message);
+  }
+
+  // Messages sent into the turn that the agent never read (they arrived as
+  // it was finishing) become ordinary queued messages: nothing typed is lost,
+  // and the drain below starts the first of them.
+  for (const steer of unsentSteers) {
+    await enqueueMessage({
+      projectId,
+      threadId,
+      userId: steer.userId ?? binding.userId,
+      message: { id: steer.id, role: "user", parts: [{ type: "text", text: steer.text }] },
+    }).catch((err) => console.error("[turn-finished] could not queue an unread steer:", err));
   }
 
   // Only the thread's CURRENT turn updates its live record and status; a
@@ -80,7 +93,14 @@ export async function POST(req: Request) {
   if (record?.turnId === turnId) {
     if (sawEndTurn) await markTurnEnded(projectId, threadId, turnId);
     else await markTurnDead(projectId, threadId, turnId);
-    const failure = errorText && !errorText.startsWith(STOPPED_PREFIX) ? errorText.slice(0, 500) : null;
+    // A turn can fail and still end cleanly (the agent reports the error,
+    // then stops), so the classified failure counts as well as a crash.
+    const failure =
+      classified && classified.class !== "stopped"
+        ? classified.message.slice(0, 500)
+        : errorText && !errorText.startsWith(STOPPED_PREFIX)
+          ? errorText.slice(0, 500)
+          : null;
     await noteTurnEnded(threadId, failure);
     // The resume pointer — the live route also saves it, but a turn started
     // by the queue drain (or whose route died early) has no live route.

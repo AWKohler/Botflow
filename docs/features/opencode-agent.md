@@ -57,6 +57,15 @@ Pinned versions (env-overridable; installed locally in the sandbox under
 
 Rate limit bucket: `opencode` (`RL_OPENCODE`, default 10/min).
 
+## Text streaming at 1.19 (2026-11-28)
+
+Recorded from a real turn on the pinned `1.19.0` binary: assistant text and
+reasoning arrive as `message.part.delta` events (`{ partID, field: "text",
+delta }`); `message.part.updated` fires only when a part starts and when it
+ends. A translator that reads only `message.part.updated` shows each block
+when it finishes, with no error. The translator reads both shapes. See
+[agent integration](./agent-integration.md) for the recording workflow.
+
 ## Integration-spike findings (2026-07-03, opencode 1.17.13)
 
 Everything below was verified against the real binary/SDK/source at the

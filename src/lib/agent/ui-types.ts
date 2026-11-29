@@ -2,10 +2,10 @@ export type ToolStatus = 'invoked' | 'success' | 'error';
 
 export type FileChangeData = {
   filePath: string;
-  before: string;
-  after: string;
   additions: number;
   deletions: number;
+  /** Unified-diff hunks of the change (see FileChange in work-items.ts). */
+  diff?: string;
 };
 
 export type ToolCallData = {

@@ -16,6 +16,15 @@ export type ModelId =
 
 export type Provider = "openai" | "anthropic" | "google" | "xai" | "fireworks";
 
+/** How each provider is named to people ("OpenAI is temporarily unavailable"). */
+export const PROVIDER_DISPLAY_NAME: Record<Provider, string> = {
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+  google: "Google",
+  xai: "xAI",
+  fireworks: "Fireworks",
+};
+
 export type EffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
 
 export interface ModelConfig {

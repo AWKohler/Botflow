@@ -158,6 +158,9 @@ const POLICY: Record<string, Access> = {
   'POST threads/[threadId]/queue': 'editor',
   'POST threads/[threadId]/queue/drain': 'editor',
   'DELETE threads/[threadId]/queue/[queueId]': 'editor',
+  'POST threads/[threadId]/steer': 'editor',
+  'POST threads/[threadId]/rewind': 'editor',
+  'POST threads/[threadId]/rewind/redo': 'editor',
 };
 
 /**
@@ -368,7 +371,7 @@ describe('owner-only fields never reach editors', () => {
     const res = await callRoute(mod[method], {
       method,
       params: { id: p.id },
-      body: method === 'PATCH' ? { publicDescription: 'x' } : undefined,
+      body: method === 'PATCH' ? { model: 'gpt-6-luna' } : undefined,
     });
     expect(res.status).toBe(200);
     const text = await res.text();
