@@ -1145,3 +1145,260 @@ export const simHosts = pgTable('sim_hosts', {
 });
 
 export type SimHostRow = typeof simHosts.$inferSelect;
+
+// ─── Hackathons (src/lib/hackathon/, docs/features/hackathon.md) ────────────
+// An event run by the platform admin: contestants join with a code, build
+// projects against a clock on a model lineup the admin controls live, submit
+// one project and get judged. Nothing here touches existing tables: a project
+// belongs to a hackathon through hackathon_projects.
+
+/** Admin-set switches that don't need their own column. */
+export interface HackathonSettings {
+  /** Contestants may also pick their own models (plan, keys, credits) in hackathon projects. */
+  allowPersonalModels?: boolean;
+  /** 'hackathon': new projects get a Convex backend on the hackathon's Convex sign-in. */
+  convexMode?: 'byoc' | 'hackathon';
+  /** Real-money caps in USD (usage covered by a Claude/ChatGPT plan doesn't count). */
+  totalBudgetUsd?: number | null;
+  perUserBudgetUsd?: number | null;
+  /** Judging criteria; a submission's score is the weighted sum. */
+  criteria?: { id: string; label: string; max: number; weight: number }[];
+  /** Contestants can no longer change which project they submit. */
+  submissionsLocked?: boolean;
+  /** hackathon_models.id new threads in hackathon projects start on. */
+  defaultModelId?: string | null;
+}
+
+export interface HackathonAward {
+  id: string;
+  title: string;
+  /** hackathon_participants.id of the winning submission; null until picked. */
+  participantId: string | null;
+  /** Shown to contestants (and replayable on the stage) once revealed. */
+  revealedAt?: string | null;
+}
+
+export interface HackathonAnnouncement {
+  id: string;
+  text: string;
+  at: string;
+}
+
+export const hackathons = pgTable('hackathons', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  name: text('name').notNull(),
+  tagline: text('tagline'),
+  /** The brief contestants read: theme, rules, prizes. Plain text / markdown. */
+  brief: text('brief'),
+  /** What contestants type to get in. Unique; regenerable. */
+  joinCode: text('join_code').notNull(),
+  /**
+   * 'draft'    being set up; invisible to contestants
+   * 'open'     lobby: joinable, clock not started
+   * 'live'     clock running, hackathon models usable
+   * 'paused'   clock frozen (paused_remaining_ms), models refuse
+   * 'ended'    time is up; contestants pick their submission
+   * 'judging'  submissions locked
+   * 'complete' results announced
+   * A 'live' hackathon whose ends_at has passed is treated as 'ended'
+   * everywhere (effectiveStatus) without anything having to flip the row.
+   */
+  status: text('status').notNull().default('draft'),
+  /** Length of the build window; applied when the clock starts. */
+  durationMinutes: integer('duration_minutes').notNull().default(180),
+  startedAt: timestamp('started_at'),
+  endsAt: timestamp('ends_at'),
+  /** While paused: how much time was left on the clock. */
+  pausedRemainingMs: bigint('paused_remaining_ms', { mode: 'number' }),
+  joinsOpen: boolean('joins_open').notNull().default(true),
+  maxParticipants: integer('max_participants'),
+  settings: jsonb('settings').$type<HackathonSettings>().notNull().default({}),
+  awards: jsonb('awards').$type<HackathonAward[]>().notNull().default([]),
+  announcement: jsonb('announcement').$type<HackathonAnnouncement>(),
+  /** The admin's computer, when models are routed through it (scripts/hackathon-companion.mjs). */
+  relayUrl: text('relay_url'),
+  /** encryptSecret() of the shared secret the companion checks. */
+  relaySecretEnc: text('relay_secret_enc'),
+  createdBy: text('created_by').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+}, (t) => ({
+  joinCodeUnique: uniqueIndex('hackathons_join_code_unique').on(t.joinCode),
+  statusIdx: index('hackathons_status_idx').on(t.status),
+}));
+
+export type Hackathon = typeof hackathons.$inferSelect;
+export type NewHackathon = typeof hackathons.$inferInsert;
+
+export const hackathonParticipants = pgTable('hackathon_participants', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  hackathonId: uuid('hackathon_id').notNull().references(() => hackathons.id, { onDelete: 'cascade' }),
+  userId: text('user_id').notNull(),
+  /** Name shown on the admin's board and the stage (defaults to the account name). */
+  displayName: text('display_name'),
+  /** 'active' | 'removed' (removed by the admin: no models, can't rejoin). */
+  status: text('status').notNull().default('active'),
+  /** Real-money cap for this contestant, overriding the hackathon default. */
+  budgetUsd: text('budget_usd'),
+  joinedAt: timestamp('joined_at').defaultNow().notNull(),
+  /** The project this contestant enters. One of their hackathon_projects. */
+  submittedProjectId: uuid('submitted_project_id').references(() => projects.id, { onDelete: 'set null' }),
+  submittedAt: timestamp('submitted_at'),
+  /** One-line pitch shown with the submission. */
+  submissionNote: text('submission_note'),
+}, (t) => ({
+  hackathonUserUnique: uniqueIndex('hackathon_participants_hackathon_user_unique').on(t.hackathonId, t.userId),
+  userIdIdx: index('hackathon_participants_user_id_idx').on(t.userId),
+}));
+
+export type HackathonParticipant = typeof hackathonParticipants.$inferSelect;
+
+/** Projects created by a contestant while the clock ran. */
+export const hackathonProjects = pgTable('hackathon_projects', {
+  projectId: uuid('project_id').primaryKey().references(() => projects.id, { onDelete: 'cascade' }),
+  hackathonId: uuid('hackathon_id').notNull().references(() => hackathons.id, { onDelete: 'cascade' }),
+  /** The contestant who created it. */
+  userId: text('user_id').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+}, (t) => ({
+  hackathonUserIdx: index('hackathon_projects_hackathon_user_idx').on(t.hackathonId, t.userId),
+}));
+
+export type HackathonProject = typeof hackathonProjects.$inferSelect;
+
+/**
+ * One entry in a hackathon's model lineup. Contestants see `label` and
+ * `glyph`; what serves it (`harness`, `source`, the model behind it) can be
+ * swapped while the hackathon runs, and threads that picked the entry follow.
+ */
+export const hackathonModels = pgTable('hackathon_models', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  hackathonId: uuid('hackathon_id').notNull().references(() => hackathons.id, { onDelete: 'cascade' }),
+  label: text('label').notNull(),
+  /** An emoji / up to a few characters, or a built-in glyph name ('openai', 'anthropic', …). */
+  glyph: text('glyph'),
+  description: text('description'),
+  /** In the contestants' picker right now. */
+  enabled: boolean('enabled').notNull().default(true),
+  sortOrder: integer('sort_order').notNull().default(0),
+  /** Agent that runs the turn: 'opencode' | 'claude-code' | 'codex'. */
+  harness: text('harness').notNull(),
+  /**
+   * Who answers and who pays:
+   * 'platform'      Botflow's own provider key (real money, budgets apply)
+   * 'claude-plan'   the hackathon's Claude sign-in (Claude Code only)
+   * 'chatgpt-plan'  the hackathon's ChatGPT sign-in (Codex only)
+   * 'endpoint'      a server the admin names (endpoint_base_url)
+   */
+  source: text('source').notNull(),
+  /** Botflow model this entry is priced and capped as (a ModelId); null for a free-form model. */
+  baseModelId: text('base_model_id'),
+  /** Model id sent upstream. */
+  apiModelId: text('api_model_id').notNull(),
+  /** Reasoning effort pinned on every request; null = the provider's default. */
+  effort: text('effort'),
+  endpointBaseUrl: text('endpoint_base_url'),
+  /** encryptSecret() of the endpoint's API key. */
+  endpointApiKeyEnc: text('endpoint_api_key_enc'),
+  /** Send this entry's requests through the admin's computer (hackathons.relay_url). */
+  viaRelay: boolean('via_relay').notNull().default(false),
+  contextTokens: integer('context_tokens'),
+  supportsImages: boolean('supports_images').notNull().default(true),
+  // List prices in USD per million tokens, as text (exact decimals). Null =
+  // priced as base_model_id; a free-form model with no prices costs nothing.
+  priceInput: text('price_input'),
+  priceCachedInput: text('price_cached_input'),
+  priceOutput: text('price_output'),
+  /** USD caps on this entry: for everyone together, and per contestant. */
+  budgetUsd: text('budget_usd'),
+  perUserBudgetUsd: text('per_user_budget_usd'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+}, (t) => ({
+  hackathonIdx: index('hackathon_models_hackathon_idx').on(t.hackathonId, t.sortOrder),
+}));
+
+export type HackathonModel = typeof hackathonModels.$inferSelect;
+export type NewHackathonModel = typeof hackathonModels.$inferInsert;
+
+/**
+ * What the hackathon's models were used for, per contestant and entry. Written
+ * only by the LLM proxy from metered responses. `cost_micros` is the list
+ * price in millionths of a dollar; `funding` says who actually paid, so plan
+ * usage can be left out of the bill.
+ */
+export const hackathonUsage = pgTable('hackathon_usage', {
+  hackathonId: uuid('hackathon_id').notNull().references(() => hackathons.id, { onDelete: 'cascade' }),
+  userId: text('user_id').notNull(),
+  /** hackathon_models.id (kept as plain text so usage outlives a deleted entry). */
+  modelId: text('model_id').notNull(),
+  /** Label when it was last used. */
+  modelLabel: text('model_label').notNull(),
+  /** 'api' (platform key or a priced endpoint: real money) | 'plan' (a Claude/ChatGPT plan). */
+  funding: text('funding').notNull(),
+  requests: integer('requests').notNull().default(0),
+  tokensIn: bigint('tokens_in', { mode: 'number' }).notNull().default(0),
+  tokensOut: bigint('tokens_out', { mode: 'number' }).notNull().default(0),
+  cachedTokensRead: bigint('cached_tokens_read', { mode: 'number' }).notNull().default(0),
+  cachedTokensWrite: bigint('cached_tokens_write', { mode: 'number' }).notNull().default(0),
+  costMicros: bigint('cost_micros', { mode: 'number' }).notNull().default(0),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.hackathonId, t.userId, t.modelId, t.funding] }),
+}));
+
+export type HackathonUsageRow = typeof hackathonUsage.$inferSelect;
+
+/** Spend and tokens per five minutes, for the burn chart. */
+export const hackathonUsageBuckets = pgTable('hackathon_usage_buckets', {
+  hackathonId: uuid('hackathon_id').notNull().references(() => hackathons.id, { onDelete: 'cascade' }),
+  /** Start of the five-minute window, epoch seconds. */
+  bucket: bigint('bucket', { mode: 'number' }).notNull(),
+  funding: text('funding').notNull(),
+  requests: integer('requests').notNull().default(0),
+  tokens: bigint('tokens', { mode: 'number' }).notNull().default(0),
+  costMicros: bigint('cost_micros', { mode: 'number' }).notNull().default(0),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.hackathonId, t.bucket, t.funding] }),
+}));
+
+/** The feed on the admin's board and the stage: joins, projects, turns, submissions. */
+export const hackathonEvents = pgTable('hackathon_events', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  hackathonId: uuid('hackathon_id').notNull().references(() => hackathons.id, { onDelete: 'cascade' }),
+  userId: text('user_id'),
+  /** 'joined' | 'project_created' | 'turn_started' | 'submitted' | 'announcement' | 'status' | … */
+  type: text('type').notNull(),
+  data: jsonb('data').$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+}, (t) => ({
+  hackathonCreatedIdx: index('hackathon_events_hackathon_created_idx').on(t.hackathonId, t.createdAt),
+}));
+
+export type HackathonEvent = typeof hackathonEvents.$inferSelect;
+
+/** A judge's score for one submission on one criterion. */
+export const hackathonScores = pgTable('hackathon_scores', {
+  hackathonId: uuid('hackathon_id').notNull().references(() => hackathons.id, { onDelete: 'cascade' }),
+  participantId: uuid('participant_id').notNull().references(() => hackathonParticipants.id, { onDelete: 'cascade' }),
+  criterionId: text('criterion_id').notNull(),
+  /** Who scored; several judges' scores are averaged. */
+  judge: text('judge').notNull().default('Judge'),
+  score: text('score').notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.participantId, t.criterionId, t.judge] }),
+  hackathonIdx: index('hackathon_scores_hackathon_idx').on(t.hackathonId),
+}));
+
+/**
+ * Sign-ins that belong to a hackathon, not to a person: its Claude, ChatGPT
+ * and Convex connections. Read and written through user-credentials.ts under
+ * the id `hackathon:<uuid>`, so token refresh works exactly as it does for a
+ * user. `data` is encryptSecret() of the JSON.
+ */
+export const serviceCredentials = pgTable('service_credentials', {
+  principal: text('principal').primaryKey(),
+  data: text('data').notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});

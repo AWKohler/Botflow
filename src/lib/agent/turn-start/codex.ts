@@ -72,6 +72,7 @@ import { clearStartupPhase, noteStartupPhase } from "@/lib/agent/startup-phase";
 import type { TurnStartContext, TurnStartResult } from "./types";
 import { acquireThreadSpawnLock, releaseThreadSpawnLock } from "./spawn-lock";
 import { wantsProgressBeacon } from "@/lib/native/agent-push";
+import { proxyProviderForEntry, sandboxProxyBase } from "@/lib/hackathon/turn";
 
 const SANDBOX_CWD = "/vercel/sandbox";
 
@@ -79,36 +80,46 @@ export async function startCodexTurn(ctx: TurnStartContext): Promise<TurnStartRe
   const { userId, projectId, platform, messages, project, thread, origin } = ctx;
   const threadId = thread.id;
   const selectedModel = threadModel(thread, project);
+  // A hackathon model (startAgentTurn decided): the lineup entry names the
+  // model and pays; the user's own ChatGPT sign-in plays no part.
+  const hk = ctx.hackathon ?? null;
 
-  const creds = await getUserCredentials(userId);
-  const userTier = await getUserTier(userId);
-  // Re-derive server-side: the routing decision is never the client's.
-  const derived = deriveAgentBackend({
-    model: selectedModel,
-    platform,
-    creds: credFlagsFromUserCredentials(creds),
-    tier: userTier,
-  });
-  if (derived.backend !== "codex") {
-    return { ok: false, response: agentUnavailableResponse("backend_mismatch") };
-  }
-  if (!derived.runnable) {
-    return { ok: false, response: agentUnavailableResponse(derived.reason) };
-  }
+  if (!hk) {
+    const creds = await getUserCredentials(userId);
+    const userTier = await getUserTier(userId);
+    // Re-derive server-side: the routing decision is never the client's.
+    const derived = deriveAgentBackend({
+      model: selectedModel,
+      platform,
+      creds: credFlagsFromUserCredentials(creds),
+      tier: userTier,
+    });
+    if (derived.backend !== "codex") {
+      return { ok: false, response: agentUnavailableResponse("backend_mismatch") };
+    }
+    if (!derived.runnable) {
+      return { ok: false, response: agentUnavailableResponse(derived.reason) };
+    }
 
-  // A ChatGPT sign-in that can't be refreshed would only fail at the first
-  // model request, after the whole sandbox setup: say so now.
-  const signIn = {
-    codexOAuthAccessToken: creds.codexOAuthAccessToken,
-    codexOAuthRefreshToken: creds.codexOAuthRefreshToken,
-    codexOAuthExpiresAt: creds.codexOAuthExpiresAt,
-  };
-  if (!(await getFreshCodexCredentials(signIn, userId))) {
-    return { ok: false, response: agentUnavailableResponse("codex_reconnect") };
+    // A ChatGPT sign-in that can't be refreshed would only fail at the first
+    // model request, after the whole sandbox setup: say so now.
+    const signIn = {
+      codexOAuthAccessToken: creds.codexOAuthAccessToken,
+      codexOAuthRefreshToken: creds.codexOAuthRefreshToken,
+      codexOAuthExpiresAt: creds.codexOAuthExpiresAt,
+    };
+    if (!(await getFreshCodexCredentials(signIn, userId))) {
+      return { ok: false, response: agentUnavailableResponse("codex_reconnect") };
+    }
+  }
+  const hackathonProvider = hk ? proxyProviderForEntry(hk.entry) : null;
+  const hackathonBase = hk ? sandboxProxyBase(origin, hk.entry) : null;
+  if (hk && (!hackathonProvider || !hackathonBase)) {
+    return { ok: false, response: agentUnavailableResponse("no_provider_credentials") };
   }
 
   const userPrompt = extractCurrentUserText(messages);
-  const supportsImages = MODEL_CONFIGS[selectedModel].supportsImages;
+  const supportsImages = hk ? hk.entry.supportsImages : MODEL_CONFIGS[selectedModel].supportsImages;
   const imageParts = supportsImages ? extractCurrentUserImageParts(messages) : [];
   const images = imageParts.length ? await fetchPromptImages(imageParts) : [];
   if (!userPrompt && images.length === 0) {
@@ -119,15 +130,16 @@ export async function startCodexTurn(ctx: TurnStartContext): Promise<TurnStartRe
   const preamble = buildPriorConversationPreamble(messages);
 
   const turnId = Math.random().toString(36).slice(2, 10);
-  const modelId = MODEL_CONFIGS[selectedModel].apiModelId;
+  const modelId = hk ? hk.entry.apiModelId : MODEL_CONFIGS[selectedModel].apiModelId;
   const llmProxyToken = await mintLlmProxyToken({
     userId,
     projectId,
     turnId,
-    provider: "codex",
-    credMode: "oauth",
+    provider: hackathonProvider ?? "codex",
+    credMode: hk ? "hackathon" : "oauth",
     modelId: selectedModel,
     modelAllowlist: [modelId],
+    ...(hk ? { hackathon: { hackathonId: hk.hackathon.id, modelId: hk.entry.id, harness: "codex" as const } } : {}),
   });
 
   // Everything below until the bridge is registered may throw (sandbox
@@ -206,9 +218,9 @@ export async function startCodexTurn(ctx: TurnStartContext): Promise<TurnStartRe
       abortPath,
       developerInstructions,
       turnId,
-      context: { provider: "OpenAI", billing: "chatgpt-plan" },
+      context: hk ? { provider: hk.entry.label, billing: "hackathon" } : { provider: "OpenAI", billing: "chatgpt-plan" },
       provider: {
-        baseURL: `${llmProxyOrigin(origin)}/api/internal/llm-proxy/codex`,
+        baseURL: hackathonBase ?? `${llmProxyOrigin(origin)}/api/internal/llm-proxy/codex`,
         token: llmProxyToken,
         ...(vercelBypass ? { headers: { "x-vercel-protection-bypass": vercelBypass } } : {}),
       },
@@ -291,7 +303,8 @@ export async function startCodexTurn(ctx: TurnStartContext): Promise<TurnStartRe
       );
     }
     // Turn marker (proxied rows are per request): counted once per turn.
-    recordTokenUsage(userId, selectedModel, 0, 0, 0, 0, 0).catch(() => {});
+    // (A hackathon turn isn't the user's usage: the hackathon's ledger has it.)
+    if (!hk) recordTokenUsage(userId, selectedModel, 0, 0, 0, 0, 0).catch(() => {});
 
     return {
       ok: true,

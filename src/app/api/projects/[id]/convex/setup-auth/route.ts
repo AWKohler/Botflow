@@ -13,7 +13,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { auth } from "@/lib/auth/server";
 import { requireProjectAccess } from "@/lib/project-access";
 import { setupConvexAuth } from "@/lib/convex-auth-setup";
-import { getUserCredentials } from "@/lib/user-credentials";
+import { convexOAuthTokenForProject } from "@/lib/hackathon/convex";
 import { getOrCreatePersistentSandbox } from "@/lib/vercel-sandbox";
 
 export const runtime = "nodejs";
@@ -70,8 +70,8 @@ export async function POST(
     // For BYOC backends, use the user's Convex OAuth access token
     let userConvexOAuthToken: string | null = null;
     if (project.backendType === "user") {
-      const creds = await getUserCredentials(userId);
-      userConvexOAuthToken = creds.convexOAuthAccessToken;
+      // The user's own Convex sign-in, or the hackathon's for a project it provisioned.
+      userConvexOAuthToken = await convexOAuthTokenForProject(project.id, userId);
       if (!userConvexOAuthToken) {
         return NextResponse.json(
           {

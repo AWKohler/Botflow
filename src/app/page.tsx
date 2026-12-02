@@ -1031,6 +1031,7 @@ import { OpenAI } from '@/components/icons/openai';
 import { Swift } from '@/components/icons/swift';
 import { WorkspacePicker } from '@/components/workspaces/workspace-picker';
 import { DEFAULT_WORKSPACE_ID, useWorkspaces } from '@/components/workspaces/use-workspaces';
+import { useHackathon } from '@/components/hackathon/use-hackathon';
 import { Instrument_Serif } from 'next/font/google';
 import {
   isManagedConvexEnabled,
@@ -1387,6 +1388,18 @@ export default function LandingV2() {
     () => (isManagedConvexEnabled() ? 'platform' : 'none'),
   );
   const [sharedBackendChoice, setSharedBackendChoice] = useState<'platform' | 'none' | 'muhkoo' | null>(null);
+  // A contestant creating a project while their hackathon's clock runs, when
+  // the hackathon brings its own Convex account: the project gets its
+  // database there (/start decides), whatever this user's plan allows, so
+  // there is nothing to choose or connect.
+  const hackathonState = useHackathon().state;
+  const hackathonDatabase = Boolean(
+    isSignedIn &&
+      hackathonState.hackathon?.providesConvex &&
+      hackathonState.hackathon.status === 'live' &&
+      hackathonState.me?.status === 'active' &&
+      workspaceId === DEFAULT_WORKSPACE_ID,
+  );
   useEffect(() => setSharedBackendChoice(null), [workspaceId]);
   const convexBackendType: 'platform' | 'user' | 'none' | 'muhkoo' = (() => {
     if (!ownerCapabilities) return backendPref;
@@ -1550,6 +1563,7 @@ export default function LandingV2() {
     // In someone else's workspace a backend is either theirs (managed) or
     // none, never the creator's own Convex account: nothing to connect.
     const needsConvexStep = !ownerCapabilities
+      && !hackathonDatabase
       && convexBackendType !== 'none'
       && convexBackendType !== 'muhkoo'
       && ((!cloudForAll && userTier === 'free') || convexBackendType === 'user' || !isManagedConvexEnabled())
@@ -1560,7 +1574,7 @@ export default function LandingV2() {
   const handleSend = useCallback(() => {
     start(Boolean(isSignedIn));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isSignedIn, prompt, platform, model, userTier, convexBackendType, hasConvexOAuth, pendingImages.length, workspaceId, creatableWorkspaces, ownerCapabilities]);
+  }, [isSignedIn, prompt, platform, model, userTier, convexBackendType, hasConvexOAuth, pendingImages.length, workspaceId, creatableWorkspaces, ownerCapabilities, hackathonDatabase]);
 
   const handleCreateProject = async () => {
     if (!pendingParams) return;
@@ -1574,7 +1588,11 @@ export default function LandingV2() {
       localStorage.removeItem(PENDING_PARAMS_KEY);
       localStorage.removeItem(PENDING_NAME_KEY);
     }
-    if (convexBackendType === 'none' || params.get('backendType') === 'none') {
+    if (hackathonDatabase) {
+      // Not one of this user's own choices: /start puts the database on the
+      // hackathon's Convex account.
+      params.set('backendType', 'hackathon');
+    } else if (convexBackendType === 'none' || params.get('backendType') === 'none') {
       params.set('backendType', 'none');
     } else if (convexBackendType === 'muhkoo' || params.get('backendType') === 'muhkoo') {
       params.set('backendType', 'muhkoo');
@@ -1846,13 +1864,14 @@ export default function LandingV2() {
       const cloudForAll = process.env.NEXT_PUBLIC_ALLOW_CLOUD_CONVEX_FOR_ALL === 'true';
       // Same rule as start(): nothing to connect in someone else's workspace.
       const needsConvex = !ownerCapabilities
+        && !hackathonDatabase
         && convexBackendType !== 'none'
         && convexBackendType !== 'muhkoo'
         && ((!cloudForAll && userTier === 'free') || convexBackendType === 'user' || !isManagedConvexEnabled())
         && !hasConvexOAuth;
       setProjectStep(needsConvex ? 'convex' : 'name');
     }
-  }, [isSignedIn, pendingParams, userTier, convexBackendType, hasConvexOAuth, ownerCapabilities, workspaces, workspacesFailed]);
+  }, [isSignedIn, pendingParams, userTier, convexBackendType, hasConvexOAuth, ownerCapabilities, workspaces, workspacesFailed, hackathonDatabase]);
 
   const orgJsonLd = {
     '@context': 'https://schema.org',
@@ -2146,7 +2165,18 @@ export default function LandingV2() {
                             no-backend template variant: web + sandboxed-web (plain Vite)
                             and swift (plain swift vs. swift-convex). Mobile/multiplatform
                             always include Convex, so the selector stays hidden there. */}
-                        {isSignedIn && (platform === 'web' || platform === 'sandboxed-web' || platform === 'swift') && (
+                        {hackathonDatabase && (
+                          <span
+                            className={cn(chipClass, 'cursor-default px-2.5 sm:gap-2 sm:px-3 pointer-coarse:px-3')}
+                            title={`${hackathonState.hackathon?.name ?? 'The hackathon'} gives each project a database`}
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img src="/convex-color.svg" className="h-3.5 w-3.5" alt="" />
+                            <span className="hidden sm:inline">Hackathon database</span>
+                            <span className="sr-only sm:hidden">Hackathon database</span>
+                          </span>
+                        )}
+                        {isSignedIn && !hackathonDatabase && (platform === 'web' || platform === 'sandboxed-web' || platform === 'swift') && (
                           <div ref={convexSelectorRef} className="relative shrink-0">
                             {connectionsPending ? (
                               <span className="block h-8 w-11 animate-pulse rounded-full bg-soft sm:w-32 pointer-coarse:h-10 pointer-coarse:w-14" role="status" aria-label="Loading backend" />

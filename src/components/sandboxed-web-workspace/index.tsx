@@ -1189,7 +1189,7 @@ export function SandboxedWebWorkspace({
   // ── Render ───────────────────────────────────────────────────────────
   return (
     // Fills the screen above the on-screen keyboard (see KeyboardInset).
-    <div data-fills-screen className="flex h-[calc(100dvh-var(--keyboard-inset,0px))] flex-col bg-surface text-fg md:flex-row">
+    <div data-fills-screen className="flex h-[calc(100dvh-var(--keyboard-inset,0px)-var(--hackathon-bar-height,0px))] flex-col bg-surface text-fg md:flex-row">
       {/* Small screens show one pane at a time; this bar switches between them. */}
       {/* One row of chrome on phones: where you are (and the way back), the
           pane switch, and the chat's actions. */}

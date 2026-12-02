@@ -46,7 +46,13 @@ const MAX_LIFETIME_MS = 6 * 60 * 60 * 1000;
 /** Distinctive prefix: greppable in logs, never mistakable for a real key. */
 const TOKEN_PREFIX = "bfap_";
 
-export type LlmProxyCredMode = "platform" | "byok" | "oauth";
+/**
+ * Whose credential the proxy uses. "hackathon": a hackathon's lineup entry
+ * decides (its key, its plan sign-in or its endpoint), looked up again on
+ * every request so the admin can swap or switch it off mid-turn; nothing is
+ * charged to the user.
+ */
+export type LlmProxyCredMode = "platform" | "byok" | "oauth" | "hackathon";
 
 export interface LlmProxyBinding {
   /** Acting user — whose credential/budget the proxy uses (billing identity
@@ -71,6 +77,9 @@ export interface LlmProxyBinding {
   modelAllowlist: string[];
   /** Epoch ms the token was minted (absent on tokens minted before the cap). */
   issuedAt?: number;
+  /** credMode "hackathon": the lineup entry this turn runs on, and the agent
+   *  it was started with (a swap to another agent ends the turn). */
+  hackathon?: { hackathonId: string; modelId: string; harness: "claude-code" | "opencode" | "codex" };
 }
 
 export async function mintLlmProxyToken(binding: LlmProxyBinding): Promise<string> {

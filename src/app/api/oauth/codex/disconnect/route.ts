@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import { auth } from '@/lib/auth/server';
-import { clearUserCredentials } from '@/lib/user-credentials';
-import { CodexSignInBusyError, clearRescuedCodexCredentials, withCodexSignInLock } from '@/lib/codex-oauth';
+import { CodexSignInBusyError } from '@/lib/codex-oauth';
+import { disconnectCodex } from '@/lib/oauth/codex-connect';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -13,16 +13,7 @@ export async function POST() {
     const { userId } = await auth();
     if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
-    await withCodexSignInLock(userId, async (changing) => {
-      await changing();
-      await clearUserCredentials(userId, [
-        'codexOAuthAccessToken',
-        'codexOAuthRefreshToken',
-        'codexOAuthExpiresAt',
-        'codexOAuthAccountId',
-      ]);
-      await clearRescuedCodexCredentials(userId);
-    });
+    await disconnectCodex(userId);
 
     return NextResponse.json({ ok: true });
   } catch (e) {

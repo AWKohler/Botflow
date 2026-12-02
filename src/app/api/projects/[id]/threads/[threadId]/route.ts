@@ -13,6 +13,7 @@ import { requireProjectAccess } from '@/lib/project-access';
 import { getThread, threadModel } from '@/lib/agent/threads';
 import { stopThreadAgent } from '@/lib/agent/stop-thread';
 import { isAcceptedModelInput, isModelDisabled, modelDisabledReason, resolveModelId } from '@/lib/agent/models';
+import { hackathonModelOf, hackathonRefForThread } from '@/lib/hackathon/threads';
 
 export const dynamic = 'force-dynamic';
 
@@ -31,6 +32,8 @@ export async function PATCH(req: NextRequest, { params }: Params) {
     const body = (await req.json().catch(() => ({}))) as {
       title?: string;
       model?: string;
+      /** "default" or a lineup entry id: put the thread on a hackathon model. */
+      hackathonModel?: string;
       archived?: boolean;
     };
     const patch: Partial<typeof chatSessions.$inferInsert> = {};
@@ -50,6 +53,14 @@ export async function PATCH(req: NextRequest, { params }: Params) {
       }
       patch.model = model;
     }
+    // A hackathon model wins over `model`. It is the thread's alone: the
+    // project's default (a Botflow model id other clients read) is left as is.
+    let hackathonRef: string | null = null;
+    if (body.hackathonModel !== undefined) {
+      hackathonRef = await hackathonRefForThread(id, body.hackathonModel);
+      if (!hackathonRef) return NextResponse.json({ error: 'Invalid model' }, { status: 400 });
+      patch.model = hackathonRef;
+    }
     if (typeof body.archived === 'boolean') {
       patch.archivedAt = body.archived ? new Date() : null;
     }
@@ -67,7 +78,7 @@ export async function PATCH(req: NextRequest, { params }: Params) {
       .where(eq(chatSessions.id, threadId))
       .returning();
     // The last model picked becomes the project's default for new threads.
-    if (patch.model) {
+    if (patch.model && !hackathonRef) {
       await db
         .update(projects)
         .set({ model: patch.model, updatedAt: new Date() })
@@ -79,6 +90,7 @@ export async function PATCH(req: NextRequest, { params }: Params) {
         id: updated.id,
         title: updated.title,
         model: threadModel(updated, access.project),
+        hackathonModel: hackathonModelOf(updated.model),
         archived: Boolean(updated.archivedAt),
       },
     });

@@ -36,6 +36,17 @@ token server-side under a per-user lock and adds it with the
 `chatgpt-account-id` header. This retired the old exception, where
 OpenCode held real Codex tokens in the sandbox.
 
+### Hackathon models
+A turn on a hackathon's lineup entry carries `credMode: "hackathon"` and the
+entry's id instead of a credential mode. The proxy looks the entry up on
+every request (`src/lib/hackathon/proxy.ts`): it decides the model (rewriting
+the request when the admin swapped it), the credential (Botflow's key, the
+hackathon's own Claude/ChatGPT sign-in, or an endpoint's key), the upstream
+(a provider, or the `custom` provider: a base URL the admin named, optionally
+reached through the admin's computer) and the budget. Usage goes to the
+hackathon's ledger, never to `usage_records` or the user's credits. See
+[hackathon.md](./hackathon.md).
+
 ## Token lifecycle
 `src/lib/agent/llm-proxy/token.ts`: `bfap_<32B>` bound in Redis to
 `{userId, projectId, turnId, provider, credMode, modelId, modelAllowlist}`;

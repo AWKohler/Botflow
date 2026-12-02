@@ -15,6 +15,10 @@ export interface ConvexOAuthStatePayload {
   userId: string;
   returnTo: string;
   ts: number;
+  /** Set when the admin is connecting a hackathon's Convex account, not their
+   *  own: the callback stores the token on the hackathon. Signed with the
+   *  rest, so a personal connect can't be turned into one or the reverse. */
+  hackathonId?: string;
 }
 
 function stateSecret(): string {
@@ -50,6 +54,7 @@ export function verifyConvexOAuthState(state: string): ConvexOAuthStatePayload |
         userId: obj.userId,
         returnTo: typeof obj.returnTo === 'string' ? obj.returnTo : '/',
         ts: obj.ts,
+        ...(typeof obj.hackathonId === 'string' ? { hackathonId: obj.hackathonId } : {}),
       };
     }
   } catch {

@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { auth } from '@/lib/auth/server';
 import { enforce, identifierFor } from '@/lib/rate-limit';
 import { signConvexOAuthState } from '@/lib/convex-oauth-state';
+import { isPanelAdmin } from '@/lib/panel/auth';
+import { isUuid } from '@/lib/hackathon/shared';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -24,7 +26,13 @@ export async function GET(req: NextRequest) {
 
   // HMAC-signed so the callback can trust the embedded userId (an unsigned state
   // could be forged with a victim's userId to bind an attacker's Convex team).
-  const state = signConvexOAuthState({ userId, returnTo, ts: Date.now() });
+  // ?hackathon=<id>: the admin is connecting a hackathon's Convex account
+  // (stored on the hackathon by the callback, never on their own account).
+  const hackathonId = searchParams.get('hackathon');
+  if (hackathonId && (!isUuid(hackathonId) || !isPanelAdmin(userId))) {
+    return NextResponse.json({ error: 'Not found' }, { status: 404 });
+  }
+  const state = signConvexOAuthState({ userId, returnTo, ts: Date.now(), ...(hackathonId ? { hackathonId } : {}) });
   const params = new URLSearchParams({
     client_id: CLIENT_ID,
     redirect_uri: REDIRECT_URI,

@@ -173,11 +173,13 @@ export function useThreads(projectId: string, viewing: string | null) {
   }, [refresh]);
 
   const create = useCallback(
-    async (model?: ModelId): Promise<ThreadSummary | null> => {
+    // A new chat starts on the model the current one runs: one of the user's
+    // own, or a hackathon model ("default" or a lineup entry).
+    async (model?: ModelId, hackathonModel?: string | null): Promise<ThreadSummary | null> => {
       const res = await fetch(base, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(model ? { model } : {}),
+        body: JSON.stringify({ ...(model ? { model } : {}), ...(hackathonModel ? { hackathonModel } : {}) }),
       });
       if (!res.ok) return null;
       const { thread } = (await res.json()) as { thread: ThreadSummary };
@@ -324,7 +326,9 @@ function ThreadRow({ thread, viewerIds, people, selected, onSelect, onRename, on
 
   const label = thread.title ?? 'New chat';
   const statusText = STATUS_LABEL[thread.status];
-  const modelName = MODEL_CONFIGS[thread.model]?.displayName ?? thread.model;
+  const modelName = thread.hackathonModel
+    ? 'Hackathon model'
+    : (MODEL_CONFIGS[thread.model]?.displayName ?? thread.model);
 
   const commitRename = async () => {
     const next = draft.trim();

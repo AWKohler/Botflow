@@ -100,7 +100,7 @@ describe('allowlist stays in sync with the handlers', () => {
   // prefixes is session-less by design, so the middleware must let it through.
   // (Operator/identity routes use their own session helpers.)
   const API = path.resolve(__dirname, 'app/api');
-  const SELF_GATED = /^(webhooks|cron|internal|auth|panel|identity)\//;
+  const SELF_GATED = /^(webhooks|cron|internal|auth|panel|hackathon-admin|identity)\//;
 
   function routeFiles(dir: string): string[] {
     return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {

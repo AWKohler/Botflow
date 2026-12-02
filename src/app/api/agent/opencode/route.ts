@@ -18,7 +18,7 @@ import { swiftProjectForbidden } from "@/lib/swift-access";
 import { enforce, identifierFor } from "@/lib/rate-limit";
 import { resolveThread } from "@/lib/agent/threads";
 import { agentUnavailableResponse, jsonError } from "@/lib/agent/turn-input";
-import { startOpenCodeTurn } from "@/lib/agent/turn-start/opencode";
+import { startAgentTurn } from "@/lib/agent/turn-start";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -88,7 +88,7 @@ export async function POST(req: Request) {
     return jsonError(404, "Thread not found");
   }
 
-  const started = await startOpenCodeTurn({
+  const started = await startAgentTurn("opencode", {
     userId,
     projectId,
     platform,

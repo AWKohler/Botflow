@@ -53,7 +53,7 @@ export interface AgentRetry {
 }
 
 /** Who is paying for the turn, which decides the wording of a limit. */
-export type BillingMode = "claude-plan" | "chatgpt-plan" | "api-key" | "credits";
+export type BillingMode = "claude-plan" | "chatgpt-plan" | "api-key" | "credits" | "hackathon";
 
 export interface FailureContext {
   /** "Anthropic", "OpenAI", "Google"… */
@@ -78,6 +78,31 @@ function providerName(ctx: FailureContext | undefined): string {
 
 const STOPPED_PREFIX = "Turn stopped";
 const CREDITS_MARK = /Botflow credits exhausted/i;
+
+/**
+ * The LLM proxy starts every refusal of a hackathon model with this (model
+ * switched off, hackathon paused or over, budget used up). Its sentence is
+ * already written for the contestant, so it is shown as is, whatever HTTP
+ * status carried it.
+ */
+export const HACKATHON_ERROR_MARK = "Hackathon: ";
+// Up to the end of the JSON string it travels in (messages hold no quotes or backslashes).
+const HACKATHON_ERROR = /Hackathon: ([^"\\\n]+)/;
+
+export function hackathonErrorText(message: string): string {
+  return `${HACKATHON_ERROR_MARK}${message}`;
+}
+
+function hackathonFailure(raw: string): AgentFailure | null {
+  const match = HACKATHON_ERROR.exec(raw);
+  if (!match) return null;
+  return {
+    class: "provider_error",
+    message: match[1].trim().slice(0, 300),
+    code: "hackathon",
+    retryable: true,
+  };
+}
 const OUTAGE =
   /upstream connect error|disconnect\/reset before headers|service unavailable|bad gateway|gateway time-?out|\b50[234]\b|\b529\b|\boverloaded\b|temporarily unavailable/i;
 const CONTEXT_OVERFLOW =
@@ -99,6 +124,8 @@ function limitFailure(ctx: FailureContext | undefined, opts: { window?: string; 
     message = `Your Claude plan has reached its ${window}usage limit. Wait for it to reset, or switch to a model that runs on Botflow credits.`;
   } else if (billing === "chatgpt-plan") {
     message = "Your ChatGPT plan has reached its usage limit. Wait for it to reset, or switch to a model that runs on Botflow credits.";
+  } else if (billing === "hackathon") {
+    message = "This hackathon model has reached a usage limit. Pick another model, or try again in a few minutes.";
   } else if (billing === "api-key") {
     message = `Your ${providerName(ctx)} API key has reached its usage limit. Check the account's billing, or switch models.`;
   } else {
@@ -134,6 +161,8 @@ export function failureFromText(raw: string, ctx?: FailureContext, status?: numb
   if (text.startsWith(STOPPED_PREFIX)) {
     return { class: "stopped", message: "Stopped.", retryable: true };
   }
+  const hackathon = hackathonFailure(text);
+  if (hackathon) return hackathon;
   if (status === 402 || CREDITS_MARK.test(text)) return creditsFailure(text);
   if (status === 429 || (status == null && RATE_LIMIT.test(text))) {
     return {
@@ -150,7 +179,9 @@ export function failureFromText(raw: string, ctx?: FailureContext, status?: numb
       message:
         ctx?.billing === "claude-plan" || ctx?.billing === "chatgpt-plan"
           ? `${name} rejected your sign-in. Reconnect it in Settings → Connections, then send again.`
-          : `${name} rejected the credentials for this model. Check them in Settings → Connections.`,
+          : ctx?.billing === "hackathon"
+            ? "This hackathon model isn't accepting requests right now. Pick another model, or tell the organizer."
+            : `${name} rejected the credentials for this model. Check them in Settings → Connections.`,
       ...(status ? { code: `api_error_${status}` } : {}),
       retryable: false,
       ...details(text),
@@ -250,6 +281,8 @@ export function failureFromClaudeResult(
   const raw = (result.result ?? result.errors?.join("\n") ?? "").trim();
   const status = result.api_error_status ?? null;
 
+  const hackathon = hackathonFailure(raw);
+  if (hackathon) return hackathon;
   if (CREDITS_MARK.test(raw) || status === 402) return creditsFailure(raw);
   if (claudeLimitRejected(rateLimit) || result.terminal_reason === "blocking_limit") {
     return limitFailure(ctx, {
@@ -317,6 +350,8 @@ export interface OpenCodeErrorInfo {
 export function failureFromOpenCodeError(error: OpenCodeErrorInfo, ctx?: FailureContext): AgentFailure {
   const raw = [error.message, error.responseBody].filter(Boolean).join("\n").trim() || error.name || "Unknown error";
   const name = error.name ?? "";
+  const hackathon = hackathonFailure(raw);
+  if (hackathon) return hackathon;
   if (name === "ContextOverflowError") return failureFromText(raw, ctx, 413);
   if (name === "ProviderAuthError") return failureFromText(raw, ctx, 401);
   if (name === "MessageOutputLengthError") {
@@ -390,6 +425,8 @@ const CODEX_STATUS: Record<string, number> = {
 export function failureFromCodexError(error: CodexErrorInfo, ctx?: FailureContext): AgentFailure {
   const raw = [error.message, error.additionalDetails].filter(Boolean).join("\n").trim() || "Unknown error";
   const code = error.codexErrorInfo;
+  const hackathon = hackathonFailure(raw);
+  if (hackathon) return hackathon;
   if (code === "usageLimitExceeded" || code === "sessionBudgetExceeded") {
     return limitFailure(ctx, { resetAt: codexResetAt(error.rateLimits), raw });
   }
