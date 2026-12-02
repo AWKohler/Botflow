@@ -56,7 +56,15 @@ export type DerivationReason =
   // never is now; never derived any more.
   | "codex_blocked_byok"
   | "codex_blocked_platform"
-  | "codex_blocked_unavailable";
+  | "codex_blocked_unavailable"
+  // A hackathon project: the thread runs an entry of the hackathon's model
+  // lineup, on the agent that entry names (src/lib/hackathon/). Never derived
+  // here: the panel sets it from the hackathon's state, and the server
+  // decides independently (resolveHackathonTurn).
+  | "hackathon"
+  | "hackathon_paused"
+  | "hackathon_no_models"
+  | "hackathon_used_up";
 
 export interface DeriveBackendInput {
   model: ModelId;
@@ -234,6 +242,33 @@ export function describeDerivation(reason: DerivationReason): {
         title: "Your ChatGPT plan can't be used on a shared project",
         body:
           "ChatGPT sign-in needs your real tokens inside the project's sandbox, which everyone on a shared project can reach, so it's turned off here. Add an OpenAI API key in Settings → Connections, or pick a different model.",
+      };
+    case "hackathon":
+      return {
+        chipTitle: "Hackathon model",
+        title: "Running on the hackathon's models",
+        body:
+          "This project is part of a hackathon, so its turns run on the models the organizer provides. They cost you nothing, and the organizer can change the list while the hackathon runs.",
+      };
+    case "hackathon_paused":
+      return {
+        chipTitle: "Hackathon paused",
+        title: "The hackathon is paused",
+        body:
+          "The organizer paused the clock, so the hackathon's models are resting too. Your work is safe. Send your message again when the clock restarts.",
+      };
+    case "hackathon_no_models":
+      return {
+        chipTitle: "No hackathon models yet",
+        title: "No hackathon models are switched on",
+        body:
+          "The organizer hasn't switched on any models for this hackathon yet. They appear here as soon as they do.",
+      };
+    case "hackathon_used_up":
+      return {
+        chipTitle: "Model budget used up",
+        title: "This hackathon model's budget is used up",
+        body: "Pick another model from the hackathon's list to keep going.",
       };
     case "no_credentials":
       return {

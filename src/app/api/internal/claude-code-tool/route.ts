@@ -40,6 +40,7 @@ import {
 } from "@/lib/agent/modal-wait";
 import { makeStripeLookupKey } from "@/lib/stripe-scaffold";
 import { getUserCredentials } from "@/lib/user-credentials";
+import { convexOAuthTokenForProject } from "@/lib/hackathon/convex";
 import { getOrCreatePersistentSandbox } from "@/lib/vercel-sandbox";
 import {
   getSandboxBrowserLog,
@@ -1396,8 +1397,8 @@ export async function POST(req: Request) {
 
       let userConvexOAuthToken: string | null = null;
       if (project.backendType === "user") {
-        const creds = await getUserCredentials(binding.userId);
-        userConvexOAuthToken = creds.convexOAuthAccessToken;
+        // The user's own Convex sign-in, or the hackathon's for a project it provisioned.
+        userConvexOAuthToken = await convexOAuthTokenForProject(project.id, binding.userId);
         if (!userConvexOAuthToken) {
           return NextResponse.json({
             ok: false,

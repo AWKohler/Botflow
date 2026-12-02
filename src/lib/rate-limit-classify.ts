@@ -87,6 +87,12 @@ const RULES: Array<[RegExp, Tier]> = [
   // bucket must never block loading the projects page, and saturated polling
   // must never block a model-select PATCH.
   [/^\/api\/projects/, { read: 'read', mutate: 'write' }],
+  // Hackathons: contestants' editors and the admin's board poll these every
+  // few seconds (DB + Redis only, never a sandbox); the admin's own Claude /
+  // ChatGPT sign-in check polls like the personal one.
+  [/^\/api\/hackathon-admin\//, { read: 'poll', mutate: 'write' }],
+  [/^\/api\/hackathon\/join/, 'oauthExchange'],
+  [/^\/api\/hackathon(\/|$)/, { read: 'poll', mutate: 'write' }],
   // iOS app: the agents overview is a DB/Redis poll like the thread list.
   [/^\/api\/native\/agents/, 'poll'],
   [/^\/api\/native\//, { read: 'read', mutate: 'write' }],

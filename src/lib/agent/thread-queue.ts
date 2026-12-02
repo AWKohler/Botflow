@@ -21,9 +21,7 @@ import { deriveAgentBackend } from "./derive-backend";
 import { getTurnRecord, isTurnLive } from "./claude-code/turn-registry";
 import { notRolledBack } from "./checkpoints/undo-store";
 import { ensureThreadSegment, getThread, threadModel } from "./threads";
-import { startClaudeCodeTurn } from "./turn-start/claude-code";
-import { startOpenCodeTurn } from "./turn-start/opencode";
-import { startCodexTurn } from "./turn-start/codex";
+import { startAgentTurn } from "./turn-start";
 
 /** UIMessage metadata key carrying the routing reason the sender's page
  *  showed (see TurnStartContext.expectedRoutingReason). */
@@ -290,13 +288,11 @@ export async function drainThreadQueue(input: {
     creds: credFlagsFromUserCredentials(creds),
     tier,
   });
-  const start =
-    derived.backend === "claude-code" ? startClaudeCodeTurn : derived.backend === "codex" ? startCodexTurn : startOpenCodeTurn;
 
   let result;
   try {
     const queuedReason = (queued.metadata as Record<string, unknown> | undefined)?.[QUEUED_ROUTING_REASON_KEY];
-    result = await start({
+    result = await startAgentTurn(derived.backend, {
       userId: item.userId,
       projectId,
       platform,

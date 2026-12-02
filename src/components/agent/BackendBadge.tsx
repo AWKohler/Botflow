@@ -170,6 +170,10 @@ const CHIP_VISIBLE_REASONS: ReadonlySet<DerivationReason> = new Set<DerivationRe
   "codex_blocked_byok",
   "codex_blocked_platform",
   "codex_blocked_unavailable",
+  // A hackathon model that can't run right now: say why.
+  "hackathon_paused",
+  "hackathon_no_models",
+  "hackathon_used_up",
 ]);
 
 export interface BackendChipProps {

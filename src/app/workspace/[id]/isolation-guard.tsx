@@ -6,6 +6,7 @@ import { buttonClass } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
 import { PersistentWorkspace } from '@/components/persistent-workspace';
 import { SandboxedWebWorkspace } from '@/components/sandboxed-web-workspace';
+import { HackathonEditorBar } from '@/components/hackathon/participant/hackathon-editor-bar';
 import type { ProjectPlatform, BackendType } from '@/lib/project-platform';
 
 interface Props {
@@ -24,21 +25,26 @@ interface Props {
  *
  * Vercel sandboxes run server-side, so the old WebContainer cross-origin
  * isolation reload and desktop-only device gate are no longer needed.
+ *
+ * A contestant in a running hackathon also gets its strip (the clock, the
+ * way to submit) above whichever editor this is. The strip is a sibling that
+ * renders nothing for everyone else, and the editors subtract its height
+ * through `--hackathon-bar-height`, so the editor's own tree and sizing are
+ * the same with or without it.
  */
 export function IsolationGuard({ projectId, initialPrompt, platform, backendType }: Props) {
-  if (platform === 'swift') {
-    return <PersistentWorkspace projectId={projectId} initialPrompt={initialPrompt} platform={platform} />;
-  }
-  if (platform === 'web') {
-    return (
-      <WebContainerMigrationGate
-        projectId={projectId}
-        initialPrompt={initialPrompt}
-        backendType={backendType}
-      />
-    );
-  }
-  return <SandboxedWebWorkspace projectId={projectId} initialPrompt={initialPrompt} backendType={backendType} />;
+  return (
+    <>
+      <HackathonEditorBar projectId={projectId} />
+      {platform === 'swift' ? (
+        <PersistentWorkspace projectId={projectId} initialPrompt={initialPrompt} platform={platform} />
+      ) : platform === 'web' ? (
+        <WebContainerMigrationGate projectId={projectId} initialPrompt={initialPrompt} backendType={backendType} />
+      ) : (
+        <SandboxedWebWorkspace projectId={projectId} initialPrompt={initialPrompt} backendType={backendType} />
+      )}
+    </>
+  );
 }
 
 /**
@@ -92,7 +98,7 @@ function WebContainerMigrationGate({
 
   if (status === 'error') {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-bg px-6 text-fg">
+      <div className="flex min-h-[calc(100vh-var(--hackathon-bar-height,0px))] items-center justify-center bg-bg px-6 text-fg">
         <EmptyState
           icon={AlertTriangle}
           tone="danger"
@@ -117,7 +123,7 @@ function WebContainerMigrationGate({
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-bg px-6 text-fg">
+    <div className="flex min-h-[calc(100vh-var(--hackathon-bar-height,0px))] items-center justify-center bg-bg px-6 text-fg">
       <div className="flex max-w-sm flex-col items-center text-center">
         <Loader2 className="mb-4 h-5 w-5 animate-spin text-muted" />
         <h1 className="text-[15px] font-semibold">Upgrading this project…</h1>

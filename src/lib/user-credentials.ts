@@ -13,8 +13,9 @@
 import { identityClient } from '@/lib/auth/server';
 import { redis } from './redis';
 import { getDb } from '@/db';
-import { userSettings } from '@/db/schema';
+import { serviceCredentials, userSettings } from '@/db/schema';
 import { eq } from 'drizzle-orm';
+import { decryptSecret, encryptSecret } from './secrets';
 
 export interface UserCredentials {
   // BYOK API keys
@@ -65,6 +66,82 @@ export interface UserCredentials {
 
 const CACHE_TTL = 300; // 5 minutes
 
+// ─── Service principals ──────────────────────────────────────────────────────
+// A sign-in that belongs to something other than a person: a hackathon's own
+// Claude, ChatGPT and Convex connections (id `hackathon:<uuid>`). They are
+// read and written through the same functions as a user's, so token refresh
+// and its locking (codex-oauth.ts, anthropic-oauth.ts) work unchanged. Stored
+// encrypted in service_credentials, never in the identity store. No account id
+// can start with this prefix.
+const SERVICE_PRINCIPAL_PREFIX = 'hackathon:';
+
+export function isServicePrincipal(id: string): boolean {
+  return id.startsWith(SERVICE_PRINCIPAL_PREFIX);
+}
+
+const EMPTY_CREDENTIALS: UserCredentials = {
+  openaiApiKey: null,
+  anthropicApiKey: null,
+  moonshotApiKey: null,
+  fireworksApiKey: null,
+  togetherApiKey: null,
+  googleApiKey: null,
+  xaiApiKey: null,
+  claudeOAuthAccessToken: null,
+  claudeOAuthRefreshToken: null,
+  claudeOAuthExpiresAt: null,
+  codexOAuthAccessToken: null,
+  codexOAuthRefreshToken: null,
+  codexOAuthExpiresAt: null,
+  codexOAuthAccountId: null,
+  githubAccessToken: null,
+  githubUsername: null,
+  githubAvatarUrl: null,
+  appleAscIssuerId: null,
+  appleAscKeyId: null,
+  appleAscKeyP8: null,
+  appleTeamId: null,
+  appleTeamName: null,
+  convexOAuthAccessToken: null,
+  convexOAuthRefreshToken: null,
+  convexOAuthExpiresAt: null,
+  convexTeamId: null,
+  convexBackendPreference: null,
+  preferredAnthropicBackend: null,
+};
+
+async function readServiceCredentials(principal: string): Promise<Partial<UserCredentials>> {
+  const [row] = await getDb()
+    .select({ data: serviceCredentials.data })
+    .from(serviceCredentials)
+    .where(eq(serviceCredentials.principal, principal))
+    .limit(1);
+  if (!row) return {};
+  const json = decryptSecret(row.data);
+  if (!json) return {};
+  try {
+    return JSON.parse(json) as Partial<UserCredentials>;
+  } catch {
+    return {};
+  }
+}
+
+async function writeServiceCredentials(principal: string, updates: Partial<UserCredentials>): Promise<void> {
+  const merged = { ...(await readServiceCredentials(principal)), ...updates };
+  const data = encryptSecret(JSON.stringify(merged));
+  await getDb()
+    .insert(serviceCredentials)
+    .values({ principal, data })
+    .onConflictDoUpdate({ target: serviceCredentials.principal, set: { data, updatedAt: new Date() } });
+}
+
+/** Forget everything a service principal holds (its hackathon was deleted). */
+export async function deleteServiceCredentials(principal: string): Promise<void> {
+  if (!isServicePrincipal(principal)) return;
+  await getDb().delete(serviceCredentials).where(eq(serviceCredentials.principal, principal));
+  await redis.del(cacheKey(principal));
+}
+
 function cacheKey(userId: string) {
   return `identity:creds:${userId}`;
 }
@@ -74,6 +151,12 @@ export async function getUserCredentials(userId: string): Promise<UserCredential
   // 1. Try cache
   const cached = await redis.get<UserCredentials>(cacheKey(userId));
   if (cached) return cached;
+
+  if (isServicePrincipal(userId)) {
+    const stored: UserCredentials = { ...EMPTY_CREDENTIALS, ...(await readServiceCredentials(userId)) };
+    await redis.setex(cacheKey(userId), CACHE_TTL, stored);
+    return stored;
+  }
 
   // 2. Read from Clerk privateMetadata
   const client = await identityClient();
@@ -169,6 +252,11 @@ export async function setUserCredentials(
   userId: string,
   updates: Partial<UserCredentials>
 ): Promise<void> {
+  if (isServicePrincipal(userId)) {
+    await writeServiceCredentials(userId, updates);
+    await redis.del(cacheKey(userId));
+    return;
+  }
   const client = await identityClient();
   await client.users.updateUserMetadata(userId, { privateMetadata: updates });
 
@@ -182,6 +270,11 @@ export async function clearUserCredentials(
   fields: (keyof UserCredentials)[]
 ): Promise<void> {
   const updates = Object.fromEntries(fields.map(field => [field, null]));
+  if (isServicePrincipal(userId)) {
+    await writeServiceCredentials(userId, updates as Partial<UserCredentials>);
+    await redis.del(cacheKey(userId));
+    return;
+  }
   const client = await identityClient();
   await client.users.updateUserMetadata(userId, { privateMetadata: updates });
   await redis.del(cacheKey(userId));

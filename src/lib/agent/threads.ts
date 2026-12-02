@@ -23,6 +23,7 @@ import {
 } from "@/db/schema";
 import { resolveModelId, type ModelId } from "./models";
 import { getTurnRecords, isTurnLive } from "./claude-code/turn-registry";
+import { defaultThreadModelRef, hackathonModelOf } from "@/lib/hackathon/threads";
 
 export type Thread = ChatSession;
 
@@ -33,6 +34,9 @@ export interface ThreadSummary {
   id: string;
   title: string | null;
   model: ModelId;
+  /** Set when the thread runs a hackathon model: "default" or a lineup entry
+   *  id. `model` is then only a stand-in for clients that don't know hackathons. */
+  hackathonModel: string | null;
   status: ThreadStatus;
   /** Finished a turn since this user last looked at the thread. */
   unread: boolean;
@@ -78,7 +82,8 @@ export async function getThread(projectId: string, threadId: string): Promise<Th
 export async function createThread(
   project: Pick<Project, "id" | "model">,
   userId: string,
-  model?: ModelId | null,
+  /** A Botflow model id, or a hackathon reference (hackathon/threads.ts). */
+  model?: string | null,
 ): Promise<Thread> {
   const db = getDb();
   const [row] = await db
@@ -86,7 +91,9 @@ export async function createThread(
     .values({
       projectId: project.id,
       createdBy: userId,
-      model: model ?? resolveModelId(project.model),
+      // Nothing picked: a project in a running hackathon starts on its
+      // default model, any other on the project's last one.
+      model: model ?? (await defaultThreadModelRef(project.id)) ?? resolveModelId(project.model),
       currentSegmentId: randomUUID(),
     })
     .returning();
@@ -250,6 +257,7 @@ export async function listThreadSummaries(
       id: r.id,
       title: r.title,
       model: threadModel(r, project),
+      hackathonModel: hackathonModelOf(r.model),
       status: computeThreadStatus({ live, needsInput: needsInput.has(r.id), lastTurnError: r.lastTurnError }),
       unread: !live && ended > 0 && ended > (viewedAt.get(r.id) ?? 0),
       createdBy: r.createdBy,

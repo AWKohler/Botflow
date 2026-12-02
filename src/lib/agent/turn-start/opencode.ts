@@ -138,6 +138,30 @@ import type { TurnStartContext, TurnStartResult } from "./types";
 import { acquireThreadSpawnLock, releaseThreadSpawnLock } from "./spawn-lock";
 import { startCodexTurn } from "./codex";
 import { wantsProgressBeacon } from "@/lib/native/agent-push";
+import { proxyProviderForEntry, sandboxProxyBase } from "@/lib/hackathon/turn";
+import type { ModelRuntime } from "@/lib/hackathon/store";
+import type { OpenCodeModelRef } from "@/lib/agent/opencode/models";
+
+/** OpenCode's provider id for a hackathon's custom endpoint (declared per turn, with the openai-compatible adapter). */
+const HACKATHON_OPENCODE_PROVIDER = "hackathon";
+
+/** A hackathon lineup entry as OpenCode's { providerID, modelID }. */
+function hackathonOpenCodeModel(entry: ModelRuntime): OpenCodeModelRef {
+  if (entry.source === "platform" && entry.baseModelId) return resolveOpenCodeModel(entry.baseModelId);
+  return {
+    providerID: HACKATHON_OPENCODE_PROVIDER,
+    modelID: entry.apiModelId,
+    // Nothing in OpenCode's catalog knows this model: say what it can do.
+    declaration: {
+      name: entry.label,
+      attachment: entry.supportsImages,
+      tool_call: true,
+      temperature: true,
+      modalities: { input: entry.supportsImages ? ["text", "image"] : ["text"], output: ["text"] },
+      limit: { context: entry.contextTokens, output: Math.min(32_000, Math.max(4_096, Math.floor(entry.contextTokens / 4))) },
+    },
+  };
+}
 
 /**
  * Start one turn on this agent in a thread: derive and check credentials,
@@ -147,10 +171,13 @@ import { wantsProgressBeacon } from "@/lib/native/agent-push";
  * refusals — they come back as `{ ok: false, response }`.
  */
 export async function startOpenCodeTurn(ctx: TurnStartContext): Promise<TurnStartResult> {
-  const { userId, projectId, platform, messages, project, thread, origin } = ctx;
-  const threadId = thread.id;
+  const { userId, platform, project, thread } = ctx;
 
   const selectedModel = threadModel(thread, project);
+  // A hackathon model (startAgentTurn decided): the lineup entry names the
+  // model and pays; the user's own credentials, tier and credits play no part.
+  const hk = ctx.hackathon ?? null;
+  if (hk) return startOpenCodeTurnWith(ctx, hackathonOpenCodeModel(hk.entry));
 
   const creds = await getUserCredentials(userId);
   const credFlags = credFlagsFromUserCredentials(creds);
@@ -174,12 +201,25 @@ export async function startOpenCodeTurn(ctx: TurnStartContext): Promise<TurnStar
   if (!derived.runnable) {
     return { ok: false, response: agentUnavailableResponse(derived.reason) };
   }
-  const modelRef = resolveOpenCodeModel(selectedModel);
+  return startOpenCodeTurnWith(ctx, resolveOpenCodeModel(selectedModel), { credFlags, userTier });
+}
+
+/** The rest of an OpenCode turn, once the model and who pays are settled. */
+async function startOpenCodeTurnWith(
+  ctx: TurnStartContext,
+  modelRef: OpenCodeModelRef,
+  /** The user's own credentials and tier; absent for a hackathon model. */
+  personal?: { credFlags: ReturnType<typeof credFlagsFromUserCredentials>; userTier: Awaited<ReturnType<typeof getUserTier>> },
+): Promise<TurnStartResult> {
+  const { userId, projectId, platform, messages, project, thread, origin } = ctx;
+  const threadId = thread.id;
+  const selectedModel = threadModel(thread, project);
+  const hk = ctx.hackathon ?? null;
 
   const userPrompt = extractCurrentUserText(messages);
   // Resolve attached images server-side (self-contained payload; the sandbox
   // may not reach the upload CDN) — skipped entirely for text-only models.
-  const supportsImages = MODEL_CONFIGS[selectedModel].supportsImages;
+  const supportsImages = hk ? hk.entry.supportsImages : MODEL_CONFIGS[selectedModel].supportsImages;
   const imageParts = supportsImages ? extractCurrentUserImageParts(messages) : [];
   const images = imageParts.length ? await fetchPromptImages(imageParts) : [];
   if (!userPrompt && images.length === 0) {
@@ -200,13 +240,16 @@ export async function startOpenCodeTurn(ctx: TurnStartContext): Promise<TurnStar
   //   platform-mode requests. (ChatGPT-plan turns never reach here: they
   //   derive to Codex.)
   const turnId = Math.random().toString(36).slice(2, 10);
-  const credMode = openCodeCredModeForModel(selectedModel, { ...credFlags, hasCodexOAuth: false });
+  const credMode = personal
+    ? openCodeCredModeForModel(selectedModel, { ...personal.credFlags, hasCodexOAuth: false })
+    : null;
 
-  const proxyProvider = proxyProviderForOpenCodeId(modelRef.providerID);
+  const proxyProvider = hk ? proxyProviderForEntry(hk.entry) : proxyProviderForOpenCodeId(modelRef.providerID);
   if (!proxyProvider) {
     return { ok: false, response: agentUnavailableResponse("no_provider_credentials") }; // unmappable — cannot happen for registry models
   }
-  if (credMode === null) {
+  if (personal && credMode === null) {
+    const userTier = personal.userTier;
     // Platform mode pre-flight — a cheap KV-only early exit at turn start
     // (never Neon on this hot path). The binding per-request gate is the
     // atomic spillover reservation at the proxy (reservePlatformCredits):
@@ -245,9 +288,10 @@ export async function startOpenCodeTurn(ctx: TurnStartContext): Promise<TurnStar
     projectId,
     turnId,
     provider: proxyProvider,
-    credMode: credMode === "byok" ? "byok" : "platform",
+    credMode: hk ? "hackathon" : credMode === "byok" ? "byok" : "platform",
     modelId: selectedModel,
     modelAllowlist: [modelRef.modelID],
+    ...(hk ? { hackathon: { hackathonId: hk.hackathon.id, modelId: hk.entry.id, harness: "opencode" as const } } : {}),
   });
 
   // ── Sandbox setup (idempotent, fast on warm boots) ───────────────────────
@@ -332,18 +376,27 @@ export async function startOpenCodeTurn(ctx: TurnStartContext): Promise<TurnStar
     // Names this turn's workspace checkpoints (undo) and its summary.
     turnId,
     // Who pays, so a failure is worded for the right account.
-    context: {
-      provider: PROVIDER_DISPLAY_NAME[MODEL_CONFIGS[selectedModel].provider] ?? "The model provider",
-      billing: credMode === "byok" ? "api-key" : "credits",
-    },
+    context: hk
+      ? { provider: hk.entry.label, billing: "hackathon" }
+      : {
+          provider: PROVIDER_DISPLAY_NAME[MODEL_CONFIGS[selectedModel].provider] ?? "The model provider",
+          billing: credMode === "byok" ? "api-key" : "credits",
+        },
     // The provider points at /api/internal/llm-proxy with the bfap_ token
     // as the api key.
     ...(llmProxyToken && proxyProvider
       ? {
           provider: {
             id: modelRef.providerID,
-            baseURL: `${llmProxyOrigin(origin)}/api/internal/llm-proxy/${proxyProvider}${LLM_PROXY_PROVIDERS[proxyProvider].sandboxBasePath}`,
+            baseURL: hk
+              ? sandboxProxyBase(origin, hk.entry)
+              : `${llmProxyOrigin(origin)}/api/internal/llm-proxy/${proxyProvider}${LLM_PROXY_PROVIDERS[proxyProvider].sandboxBasePath}`,
             apiKey: llmProxyToken,
+            // A custom endpoint isn't a provider OpenCode knows: it is declared
+            // with the OpenAI-compatible adapter.
+            ...(modelRef.providerID === HACKATHON_OPENCODE_PROVIDER
+              ? { npm: "@ai-sdk/openai-compatible", name: hk?.hackathon.name ?? "Hackathon" }
+              : {}),
             ...(process.env.VERCEL_ENV === "preview" &&
             process.env.VERCEL_AUTOMATION_BYPASS_SECRET
               ? {
@@ -483,7 +536,8 @@ export async function startOpenCodeTurn(ctx: TurnStartContext): Promise<TurnStar
   // Turn marker: proxied usage rows are per-REQUEST (countTurn:false at the
   // proxy), so the turn itself is counted once here — codex turns included,
   // for a consistent agentTurns meaning across backends.
-  recordTokenUsage(userId, selectedModel, 0, 0, 0, 0, 0).catch(() => {});
+  // (A hackathon turn isn't the user's usage: the hackathon's ledger has it.)
+  if (!hk) recordTokenUsage(userId, selectedModel, 0, 0, 0, 0, 0).catch(() => {});
 
   // The live stream is built only when a caller wants it (the agent route);
   // a server-started turn (queue drain) just leaves the detached bridge running.

@@ -116,6 +116,7 @@ import {
 import type { TurnStartContext, TurnStartResult } from "./types";
 import { acquireThreadSpawnLock, releaseThreadSpawnLock } from "./spawn-lock";
 import { wantsProgressBeacon } from "@/lib/native/agent-push";
+import { proxyProviderForEntry, sandboxProxyBase } from "@/lib/hackathon/turn";
 
 /**
  * Start one turn on this agent in a thread: derive and check credentials,
@@ -125,10 +126,13 @@ import { wantsProgressBeacon } from "@/lib/native/agent-push";
  * refusals — they come back as `{ ok: false, response }`.
  */
 export async function startClaudeCodeTurn(ctx: TurnStartContext): Promise<TurnStartResult> {
-  const { userId, projectId, platform, messages, project, thread, origin } = ctx;
-  const threadId = thread.id;
+  const { userId, platform, project, thread } = ctx;
 
   const selectedModel = threadModel(thread, project);
+  // A hackathon model (startAgentTurn decided): the lineup entry names the
+  // model and pays; the user's own Claude sign-in or key plays no part.
+  const hk = ctx.hackathon ?? null;
+  if (hk) return startClaudeCodeTurnWith(ctx, null);
   if (!isAnthropicModel(selectedModel)) {
     return { ok: false, response: agentUnavailableResponse("backend_mismatch") };
   }
@@ -155,13 +159,31 @@ export async function startClaudeCodeTurn(ctx: TurnStartContext): Promise<TurnSt
   if (!derived.runnable) {
     return { ok: false, response: agentUnavailableResponse(derived.reason) };
   }
+  return startClaudeCodeTurnWith(ctx, creds);
+}
+
+/** The rest of a Claude Code turn, once the model and who pays are settled. */
+async function startClaudeCodeTurnWith(
+  ctx: TurnStartContext,
+  /** The user's own credentials; null for a hackathon model. */
+  creds: Awaited<ReturnType<typeof getUserCredentials>> | null,
+): Promise<TurnStartResult> {
+  const { userId, projectId, platform, messages, project, thread, origin } = ctx;
+  const threadId = thread.id;
+  const selectedModel = threadModel(thread, project);
+  const hk = ctx.hackathon ?? null;
+  const hackathonProvider = hk ? proxyProviderForEntry(hk.entry) : null;
+  const hackathonBase = hk ? sandboxProxyBase(origin, hk.entry) : null;
+  if (hk && (!hackathonProvider || !hackathonBase)) {
+    return { ok: false, response: agentUnavailableResponse("no_provider_credentials") };
+  }
 
   const userPrompt = extractCurrentUserText(messages);
   // Pull any images attached to the current message and resolve them to base64
   // so the bridge can relay them to the model. Without this they're silently
   // dropped (text-only extraction ignores file parts) — the model never sees
   // them, which is exactly the "images aren't sent" bug on the Claude Code path.
-  const imageParts = extractCurrentUserImageParts(messages);
+  const imageParts = hk && !hk.entry.supportsImages ? [] : extractCurrentUserImageParts(messages);
   const images = imageParts.length ? await fetchPromptImages(imageParts) : [];
   if (!userPrompt && images.length === 0) {
     return { ok: false, response: jsonError(400, "No user text or image in last message") };
@@ -181,18 +203,26 @@ export async function startClaudeCodeTurn(ctx: TurnStartContext): Promise<TurnSt
 
   // Refresh the OAuth token if near expiry, else use the existing one. If both
   // OAuth refresh and OAuth presence fail, fall back to the BYOK API key.
-  const oauthToken = await getFreshAnthropicAccessToken(
-    {
-      claudeOAuthAccessToken: creds.claudeOAuthAccessToken,
-      claudeOAuthRefreshToken: creds.claudeOAuthRefreshToken,
-      claudeOAuthExpiresAt: creds.claudeOAuthExpiresAt,
-    },
-    userId,
-  );
+  const oauthToken = creds
+    ? await getFreshAnthropicAccessToken(
+        {
+          claudeOAuthAccessToken: creds.claudeOAuthAccessToken,
+          claudeOAuthRefreshToken: creds.claudeOAuthRefreshToken,
+          claudeOAuthExpiresAt: creds.claudeOAuthExpiresAt,
+        },
+        userId,
+      )
+    : null;
 
-  if (!oauthToken && !creds.anthropicApiKey) {
+  if (creds && !oauthToken && !creds.anthropicApiKey) {
     return { ok: false, response: agentUnavailableResponse("no_anthropic_credentials") };
   }
+  // Whether the CLI presents the proxy token as a plan sign-in (a bearer with
+  // the OAuth beta header) or as an API key. A hackathon entry on the
+  // hackathon's Claude plan is the former; everything else it serves, the latter.
+  const asPlan = hk ? hk.entry.source === "claude-plan" : Boolean(oauthToken);
+  const apiModelId = hk ? hk.entry.apiModelId : MODEL_CONFIGS[selectedModel].apiModelId;
+  const effort = hk ? hk.entry.effort : MODEL_CONFIGS[selectedModel].effort;
 
   // Hoisted above the credential write: the proxy token binds to this turn.
   const turnId = Math.random().toString(36).slice(2, 10);
@@ -207,12 +237,13 @@ export async function startClaudeCodeTurn(ctx: TurnStartContext): Promise<TurnSt
     userId,
     projectId,
     turnId,
-    provider: "anthropic",
-    credMode: oauthToken ? "oauth" : "byok",
+    provider: hackathonProvider ?? "anthropic",
+    credMode: hk ? "hackathon" : oauthToken ? "oauth" : "byok",
     modelId: selectedModel,
     // Advisory in personal modes — Claude Code legitimately calls
     // Haiku-class background models on the user's own credential.
-    modelAllowlist: [MODEL_CONFIGS[selectedModel].apiModelId],
+    modelAllowlist: [apiModelId],
+    ...(hk ? { hackathon: { hackathonId: hk.hackathon.id, modelId: hk.entry.id, harness: "claude-code" as const } } : {}),
   });
 
   // ── Sandbox setup (idempotent, fast on warm boots) ───────────────────────
@@ -272,9 +303,11 @@ export async function startClaudeCodeTurn(ctx: TurnStartContext): Promise<TurnSt
     // Names this turn's workspace checkpoints (undo) and its summary.
     turnId,
     // Who pays, so a failure is worded for the right account.
-    context: { provider: "Anthropic", billing: oauthToken ? "claude-plan" : "api-key" },
-    model: MODEL_CONFIGS[selectedModel].apiModelId,
-    ...(MODEL_CONFIGS[selectedModel].effort ? { effort: MODEL_CONFIGS[selectedModel].effort } : {}),
+    context: hk
+      ? { provider: hk.entry.label, billing: "hackathon" }
+      : { provider: "Anthropic", billing: oauthToken ? "claude-plan" : "api-key" },
+    model: apiModelId,
+    ...(effort ? { effort } : {}),
     cwd: "/vercel/sandbox",
     appendSystemPrompt,
     ...(customTools.length ? { customTools } : {}),
@@ -365,12 +398,12 @@ export async function startClaudeCodeTurn(ctx: TurnStartContext): Promise<TurnSt
   if (process.env.VERCEL_ENV === "preview" && process.env.VERCEL_AUTOMATION_BYPASS_SECRET) {
     bridgeEnv.BOTFLOW_VERCEL_BYPASS = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
   }
-  bridgeEnv.ANTHROPIC_BASE_URL = `${llmProxyOrigin(origin)}/api/internal/llm-proxy/anthropic`;
+  bridgeEnv.ANTHROPIC_BASE_URL = hackathonBase ?? `${llmProxyOrigin(origin)}/api/internal/llm-proxy/anthropic`;
   // The proxy token rides the process env in BOTH shapes — never a shared
   // file — so concurrent threads' agents can't read each other's turn token.
   // OAuth: the CLI sends it as a bearer with the OAuth beta header (the proxy
   // refreshes the REAL token server-side). BYOK: sent as the API key.
-  if (oauthToken) {
+  if (asPlan) {
     bridgeEnv.CLAUDE_CODE_OAUTH_TOKEN = llmProxyToken;
   } else {
     bridgeEnv.ANTHROPIC_API_KEY = llmProxyToken;
@@ -425,7 +458,8 @@ export async function startClaudeCodeTurn(ctx: TurnStartContext): Promise<TurnSt
   // Turn marker: proxied usage rows are per-REQUEST (countTurn:false at the
   // proxy), so the turn itself is counted once here — this also brings CC
   // turns into usage_records for the first time (zero tokens, zero credits).
-  recordTokenUsage(userId, selectedModel, 0, 0, 0, 0, 0).catch(() => {});
+  // (A hackathon turn isn't the user's usage: the hackathon's ledger has it.)
+  if (!hk) recordTokenUsage(userId, selectedModel, 0, 0, 0, 0, 0).catch(() => {});
 
   // The live stream is built only when a caller wants it (the agent route);
   // a server-started turn (queue drain) just leaves the detached bridge running.

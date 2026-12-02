@@ -9,6 +9,26 @@ import { useToast } from '@/components/ui/toast';
 import type { LimitReachedPayload } from '@/components/ui/LimitModal';
 import { useClampToViewport } from '@/components/ui/use-clamp-to-viewport';
 import { BottomSheet, useIsPhone } from '@/components/ui/sheet';
+import { HackathonGlyph } from '@/components/hackathon/glyph';
+import { capabilitiesFor } from '@/lib/agent/capabilities';
+import type { HackathonModelPublic } from '@/lib/hackathon/shared';
+
+/**
+ * A hackathon's model lineup, shown in the picker of a hackathon project. The
+ * organizer names each entry and gives it a glyph, and changes the list while
+ * the event runs; this is whatever the last poll returned.
+ */
+export interface HackathonModelChoice {
+  /** The hackathon's name: the section's heading. */
+  name: string;
+  /** Entries that are switched on, in the organizer's order. */
+  models: HackathonModelPublic[];
+  /** The entry the thread runs now; null when it runs one of the user's own models. */
+  selectedId: string | null;
+  /** Only the lineup may be used here: the user's own models are not listed. */
+  exclusive: boolean;
+  onSelect: (id: string) => void;
+}
 
 export interface ModelSelectorProps {
   value: ModelId;
@@ -35,6 +55,8 @@ export interface ModelSelectorProps {
   /** Which trigger edge the dropdown lines up with. Defaults to 'end' for the
    *  small size and 'start' otherwise. */
   align?: 'start' | 'end';
+  /** Set in a hackathon project: the organizer's lineup leads the list. */
+  hackathon?: HackathonModelChoice | null;
 }
 
 const PROVIDER_LABELS: Record<string, string> = {
@@ -95,7 +117,7 @@ function formatContextSize(tokens: number): string {
 const MODEL_ORDER: ModelId[] = (Object.keys(MODEL_CONFIGS) as ModelId[])
   .sort((a, b) => MODEL_CONFIGS[a].costMultiplier - MODEL_CONFIGS[b].costMultiplier);
 
-export function ModelSelector({ value, onChange, providerAccess, userTier = 'free', onTierLocked, size = 'md', variant = 'default', className, leading, openDirection = 'down', align }: ModelSelectorProps) {
+export function ModelSelector({ value, onChange, providerAccess, userTier = 'free', onTierLocked, size = 'md', variant = 'default', className, leading, openDirection = 'down', align, hackathon }: ModelSelectorProps) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -110,6 +132,8 @@ export function ModelSelector({ value, onChange, providerAccess, userTier = 'fre
   const providerLabel = (modelId: ModelId) => PROVIDER_LABELS[MODEL_CONFIGS[modelId].provider];
 
   const currentConfig = MODEL_CONFIGS[value];
+  // The lineup entry the thread runs, when it runs one.
+  const hackathonCurrent = hackathon?.models.find((m) => m.id === hackathon.selectedId) ?? null;
 
   const handleSelect = useCallback((modelId: ModelId) => {
     const config = MODEL_CONFIGS[modelId];
@@ -218,9 +242,65 @@ export function ModelSelector({ value, onChange, providerAccess, userTier = 'fre
     return () => document.removeEventListener('keydown', handler);
   }, [open, isPhone]);
 
+  const hackathonOptions = hackathon ? (
+    <div role="group" aria-label={`${hackathon.name} models`}>
+      <div className="px-2.5 pb-1 pt-1.5 text-[11px] font-medium uppercase tracking-wide text-subtle max-sm:px-3 max-sm:text-xs">
+        {hackathon.name}
+      </div>
+      {hackathon.models.length === 0 && (
+        <p className="px-2.5 py-2 text-xs leading-relaxed text-muted max-sm:px-3 max-sm:text-[13px]">
+          The organizer hasn&apos;t switched on any models yet.
+        </p>
+      )}
+      {hackathon.models.map((entry) => {
+        const isSelected = entry.id === hackathon.selectedId;
+        return (
+          <button
+            key={entry.id}
+            type="button"
+            disabled={entry.exhausted}
+            aria-disabled={entry.exhausted}
+            onClick={() => {
+              hackathon.onSelect(entry.id);
+              setOpen(false);
+            }}
+            className={cn(
+              'flex w-full items-center gap-3 rounded-md px-2.5 py-2 text-left transition-colors max-sm:min-h-14 max-sm:rounded-lg max-sm:px-3',
+              isSelected ? 'bg-elevated dark:bg-soft' : 'hover:bg-elevated dark:hover:bg-soft',
+              entry.exhausted && 'cursor-not-allowed opacity-50 hover:bg-transparent',
+            )}
+          >
+            <HackathonGlyph glyph={entry.glyph} size={20} />
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[13px] font-medium text-fg max-sm:text-[15px]">{entry.label}</div>
+              <div className="mt-0.5 flex items-center gap-2 text-xs text-muted max-sm:text-[13px]">
+                <span className="truncate">{entry.description || `Runs on ${capabilitiesFor(entry.harness).label}`}</span>
+                <span className="shrink-0 text-subtle">·</span>
+                <span className="shrink-0">{formatContextSize(entry.contextTokens)} context</span>
+              </div>
+            </div>
+            {isSelected && !entry.exhausted && <Check className="h-4 w-4 shrink-0 text-fg" aria-label="Selected" />}
+            {entry.exhausted && (
+              <div className="flex shrink-0 items-center gap-1 text-muted">
+                <Lock className="h-3 w-3" />
+                <span className="text-[11px]">Used up</span>
+              </div>
+            )}
+          </button>
+        );
+      })}
+      {!hackathon.exclusive && (
+        <div className="mt-1 border-t border-border px-2.5 pb-1 pt-2.5 text-[11px] font-medium uppercase tracking-wide text-subtle max-sm:px-3 max-sm:text-xs">
+          Your models
+        </div>
+      )}
+    </div>
+  ) : null;
+
   const options = (
     <>
-      {MODEL_ORDER.map((modelId) => {
+      {hackathonOptions}
+      {!hackathon?.exclusive && MODEL_ORDER.map((modelId) => {
         const config = MODEL_CONFIGS[modelId];
         const hasAccess = providerAccess[config.provider];
         const isCredentialMissing = hasAccess === false;
@@ -228,7 +308,7 @@ export function ModelSelector({ value, onChange, providerAccess, userTier = 'fre
         const userTierRank = TIER_RANK[userTier] ?? 0;
         const requiredTierRank = TIER_RANK[requiredTier] ?? 0;
         const isTierLocked = requiredTierRank > userTierRank && !hasAccess;
-        const isSelected = modelId === value;
+        const isSelected = modelId === value && !hackathonCurrent;
         const isDisabled = isModelDisabled(modelId);
         const disabledReason = isDisabled ? modelDisabledReason(modelId) : '';
 
@@ -304,7 +384,11 @@ export function ModelSelector({ value, onChange, providerAccess, userTier = 'fre
   // Says what the multiplier is relative to.
   const note = (className: string) => (
     <p className={className}>
-      Rates compare models for the same token use: a 6× model costs six times the credits of a 1× model.
+      {hackathon?.exclusive
+        ? 'The organizer picks the models for this hackathon. They cost you nothing, and the list can change while it runs.'
+        : hackathon
+          ? 'The hackathon’s models cost you nothing. For your own, rates compare models for the same token use: a 6× model costs six times the credits of a 1× model.'
+          : 'Rates compare models for the same token use: a 6× model costs six times the credits of a 1× model.'}
     </p>
   );
 
@@ -336,15 +420,21 @@ export function ModelSelector({ value, onChange, providerAccess, userTier = 'fre
                 ),
         )}
       >
-        {leading != null && (
-          <>
-            {leading}
-            {/* In the composer the glyph and model name read as one chip, so
-                spacing alone separates them — no divider. */}
-            {!isComposer && <span aria-hidden className="h-4 w-px shrink-0 bg-border" />}
-          </>
+        {/* A hackathon model wears the glyph its organizer gave it, in place
+            of the agent's mark. */}
+        {hackathonCurrent ? (
+          <HackathonGlyph glyph={hackathonCurrent.glyph} size={isComposer || isSm ? 14 : 16} />
+        ) : (
+          leading != null && (
+            <>
+              {leading}
+              {/* In the composer the glyph and model name read as one chip, so
+                  spacing alone separates them — no divider. */}
+              {!isComposer && <span aria-hidden className="h-4 w-px shrink-0 bg-border" />}
+            </>
+          )
         )}
-        <span className="truncate">{currentConfig.displayName}</span>
+        <span className="truncate">{hackathonCurrent ? hackathonCurrent.label : currentConfig.displayName}</span>
         <ChevronDown
           className={cn(
             isSm || isComposer ? 'h-3 w-3' : 'h-3.5 w-3.5',

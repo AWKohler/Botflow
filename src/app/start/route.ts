@@ -15,121 +15,26 @@ import { deriveAgentBackend } from '@/lib/agent/derive-backend';
 import { chooseProviderForNewProject } from '@/lib/sandbox-provider';
 import { canUseSwift } from '@/lib/swift-access';
 import { randomUUID } from 'node:crypto';
-
-const CONVEX_CLI_API = 'https://api.convex.dev/api';
-
-/**
- * Resolve the Convex team slug from stored credentials or the OAuth token.
- * Team-scoped tokens have format "team:<slug>|<jwt>".
- */
-function resolveTeamSlug(creds: UserCredentials): string | null {
-  if (creds.convexTeamId) return creds.convexTeamId;
-  const match = creds.convexOAuthAccessToken?.match(/^team:([^|]+)\|/);
-  return match ? match[1] : null;
-}
+import { provisionConvexWithOAuth, resolveConvexTeamSlug } from '@/lib/convex-user-provision';
+import { liveHackathonFor, tagProjectIfInHackathon } from '@/lib/hackathon/store';
+import { hackathonConvexConnection } from '@/lib/hackathon/convex';
 
 /**
  * Provision a Convex project in the user's own account via their OAuth token.
- * Uses the Convex CLI API (/api/) which accepts OAuth access tokens.
  */
 async function provisionUserConvex(
   creds: UserCredentials,
   projectDisplayName: string,
   userId: string,
 ): Promise<{ projectSlug: string; deploymentName: string; deploymentUrl: string; adminKey: string }> {
-  const teamSlug = resolveTeamSlug(creds);
-  if (!teamSlug) throw new Error('Cannot determine Convex team from OAuth token');
+  const teamSlug = resolveConvexTeamSlug(creds);
+  if (!teamSlug || !creds.convexOAuthAccessToken) throw new Error('Cannot determine Convex team from OAuth token');
 
   // Cache team slug for future requests
   if (!creds.convexTeamId) {
     await setUserCredentials(userId, { convexTeamId: teamSlug });
   }
-
-  const headers = {
-    'Authorization': `Bearer ${creds.convexOAuthAccessToken}`,
-    'Content-Type': 'application/json',
-  };
-
-  const convexProjectName = `bf-${projectDisplayName.toLowerCase().replace(/[^a-z0-9]/g, '-').slice(0, 20)}`;
-  const res = await fetch(`${CONVEX_CLI_API}/create_project`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ team: teamSlug, projectName: convexProjectName, deploymentType: 'prod' }),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Convex create_project failed: ${res.status} ${errText}`);
-  }
-
-  const data = await res.json() as Record<string, unknown>;
-  // Do NOT log the raw response — create_project can include an adminKey/deployKey.
-
-  const projectSlug =
-    (data.projectSlug as string | undefined) ||
-    (data.slug as string | undefined) ||
-    ((data.project as Record<string, unknown> | undefined)?.slug as string | undefined);
-  const deploymentName =
-    (data.deploymentName as string | undefined) ||
-    (data.prodDeploymentName as string | undefined) ||
-    ((data.prodDeployment as Record<string, unknown> | undefined)?.name as string | undefined) ||
-    '';
-  const prodUrl =
-    (data.prodUrl as string | undefined) ||
-    ((data.prodDeployment as Record<string, unknown> | undefined)?.url as string | undefined);
-
-  if (!projectSlug || !deploymentName) {
-    throw new Error(`Incomplete create_project response from Convex API — got keys: ${Object.keys(data).join(', ')}`);
-  }
-
-  // Convex no longer returns adminKey in create_project — fetch it separately.
-  let adminKey =
-    (data.adminKey as string | undefined) ||
-    (data.deployKey as string | undefined) ||
-    ((data.prodDeployment as Record<string, unknown> | undefined)?.adminKey as string | undefined);
-
-  if (!adminKey) {
-    const keyRes = await fetch(
-      `https://api.convex.dev/v1/deployments/${deploymentName}/create_deploy_key`,
-      {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ name: `ide-${Date.now()}` }),
-      },
-    );
-    const keyData = await keyRes.json() as Record<string, unknown>;
-    // Never log keyData — it contains the deploy key. Status only.
-    console.log(`[BYOC] create_deploy_key status=${keyRes.status}`);
-    if (!keyRes.ok) {
-      // Platform API v1 may not accept OAuth tokens — try the CLI API fallback
-      const cliKeyRes = await fetch(`https://api.convex.dev/api/get_admin_key`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ deploymentName, teamSlug }),
-      });
-      const cliKeyData = await cliKeyRes.json() as Record<string, unknown>;
-      console.log(`[BYOC] CLI get_admin_key status=${cliKeyRes.status}`);
-      adminKey =
-        (cliKeyData.adminKey as string | undefined) ||
-        (cliKeyData.key as string | undefined);
-    } else {
-      adminKey =
-        (keyData.key as string | undefined) ||
-        (keyData.deployKey as string | undefined) ||
-        (keyData.accessToken as string | undefined);
-    }
-    if (!adminKey) {
-      // Don't include the response body — it may contain a partial/secret key.
-      throw new Error('Failed to obtain Convex deploy key from the Convex API.');
-    }
-  }
-
-  return {
-    projectSlug,
-    deploymentName,
-    deploymentUrl: prodUrl || `https://${deploymentName}.convex.cloud`,
-    adminKey,
-  };
+  return provisionConvexWithOAuth(creds.convexOAuthAccessToken, teamSlug, projectDisplayName);
 }
 
 export async function GET(request: Request) {
@@ -243,6 +148,24 @@ export async function GET(request: Request) {
     } else {
       backendType = 'platform';
     }
+    // A contestant creating a project while a hackathon's clock runs: the
+    // project belongs to the hackathon. When the hackathon brings its own
+    // Convex sign-in, the database is created there, so the contestant
+    // needn't connect Convex or have a plan that includes one. Asking for no
+    // backend, or having a Convex account of one's own connected and chosen,
+    // still wins. (The landing page sends backendType=hackathon for this: not
+    // a choice of the user's, so it falls through the precedence above.)
+    const hackathon = target.onBehalfOfOwner ? null : await liveHackathonFor(userId).catch(() => null);
+    const hackathonConvex = hackathon ? await hackathonConvexConnection(hackathon).catch(() => null) : null;
+    // (A saved "no backend" preference doesn't count as asking: on most plans
+    // it is only what was left when managed Convex wasn't available.)
+    const viaHackathonConvex =
+      Boolean(hackathonConvex) &&
+      backendTypeParam !== 'none' &&
+      (backendType === 'platform' ||
+        backendType === 'none' ||
+        (backendType === 'user' && !creds.convexOAuthAccessToken));
+    if (viaHackathonConvex) backendType = 'user';
     console.log(
       `[start] project creation: platform=${platform} backendTypeParam=${backendTypeParam} ` +
       `pref=${creds.convexBackendPreference ?? 'null'} → backendType=${backendType}`,
@@ -257,7 +180,7 @@ export async function GET(request: Request) {
 
     // BYOC hard gate: if user selected BYOC, they MUST have a valid OAuth token.
     // Never fall through to platform provisioning — that would consume platform resources.
-    if (backendType === 'user' && !creds.convexOAuthAccessToken) {
+    if (backendType === 'user' && !viaHackathonConvex && !creds.convexOAuthAccessToken) {
       const errUrl = new URL('/', request.url);
       errUrl.searchParams.set('error', 'convex_not_connected');
       return NextResponse.redirect(errUrl);
@@ -380,6 +303,7 @@ export async function GET(request: Request) {
       return errorRedirect('workspace_owner_limit');
     }
     if (target.workspaceId) await resyncWorkspaceSwitches(project.id);
+    if (hackathon) await tagProjectIfInHackathon(project.id, userId, name, hackathon);
 
     if (backendType === 'none') {
       // No backend selected — skip provisioning entirely. The project will use
@@ -392,7 +316,10 @@ export async function GET(request: Request) {
       // BYOC: provision in the user's own Convex account via their OAuth token.
       // If this fails, delete the project and redirect with an error — never fall through.
       try {
-        const convexResult = await provisionUserConvex(creds, name, userId);
+        const convexResult =
+          viaHackathonConvex && hackathonConvex
+            ? await provisionConvexWithOAuth(hackathonConvex.accessToken, hackathonConvex.teamSlug, name)
+            : await provisionUserConvex(creds, name, userId);
 
         await db.update(projects)
           .set({

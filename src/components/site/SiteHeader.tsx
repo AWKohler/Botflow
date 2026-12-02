@@ -2,16 +2,18 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, Menu, X } from 'lucide-react';
 import { SignedIn, SignedOut, UserButton, useUser } from '@/components/auth';
 import { buttonClass } from '@/components/ui/button';
 import { NARROW_QUERY, useMediaQuery } from '@/components/ui/use-media-query';
+import { LiveDot, useHackathonTab } from '@/components/hackathon/participant/shared';
+import { useHackathon } from '@/components/hackathon/use-hackathon';
 import { cn } from '@/lib/utils';
 
 const EXPLORE_ENABLED = process.env.NEXT_PUBLIC_HIDE_EXPLORE !== 'true';
 
-type NavLink = { href: string; label: string };
+type NavLink = { href: string; label: string; live?: boolean };
 
 // Signed-out visitors see the product story; signed-in users see their
 // workspace destinations. Both end with Pricing and Docs so the header keeps
@@ -102,7 +104,15 @@ export function SiteHeader() {
     };
   }, [menuOpen]);
 
-  const links = isSignedIn ? MEMBER_LINKS : VISITOR_LINKS;
+  // While a hackathon is running (or the user is in one) members get its tab,
+  // right after Projects. Signed-out visitors get no answer, so no tab.
+  const hackathonTab = useHackathonTab(useHackathon());
+  const memberLinks = useMemo<NavLink[]>(() => {
+    if (!hackathonTab.show) return MEMBER_LINKS;
+    const [projects, ...rest] = MEMBER_LINKS;
+    return [projects, { href: '/hackathon', label: 'Hackathon', live: hackathonTab.live }, ...rest];
+  }, [hackathonTab.show, hackathonTab.live]);
+  const links = isSignedIn ? memberLinks : VISITOR_LINKS;
   const isActive = (href: string) => pathname === href || pathname.startsWith(`${href}/`);
 
   return (
@@ -138,6 +148,7 @@ export function SiteHeader() {
                 )}
               >
                 {link.label}
+                {link.live && <LiveDot />}
               </Link>
             ))}
           </nav>
@@ -196,7 +207,10 @@ export function SiteHeader() {
                         isActive(link.href) ? 'text-fg' : 'text-muted',
                       )}
                     >
-                      {link.label}
+                      <span>
+                        {link.label}
+                        {link.live && <LiveDot />}
+                      </span>
                       <ChevronRight aria-hidden="true" className="h-4 w-4 text-subtle" />
                     </Link>
                   </li>

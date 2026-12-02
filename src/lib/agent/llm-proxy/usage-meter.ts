@@ -103,6 +103,12 @@ export function rewriteRequestBody(
     /** True for the Messages endpoint itself (pins effort); count_tokens and
      *  friends still get the 400-avoidance normalization. */
     anthropicMessagesCall?: boolean;
+    /** Runs on the parsed body before anything else (hackathon models swap
+     *  the requested model here). A returned string rejects the request. */
+    before?: (body: Record<string, unknown>) => string | void;
+    /** Runs on the body last, after the per-model policy (hackathon models
+     *  pin their own effort here). */
+    after?: (body: Record<string, unknown>) => void;
   },
 ): RewriteResult | RewriteRejection {
   let parsed: Record<string, unknown>;
@@ -111,6 +117,12 @@ export function rewriteRequestBody(
   } catch {
     return { rejected: "Request body is not valid JSON" };
   }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { rejected: "Request body is not a JSON object" };
+  }
+
+  const refused = opts.before?.(parsed);
+  if (typeof refused === "string") return { rejected: refused };
 
   const model = typeof parsed.model === "string" ? parsed.model : null;
   if (opts.enforceModelAllowlist) {
@@ -175,6 +187,8 @@ export function rewriteRequestBody(
       null;
     if (requested) effectiveMaxOutput = requested;
   }
+
+  opts.after?.(parsed);
 
   return { body: JSON.stringify(parsed), model, effectiveMaxOutput, streaming };
 }

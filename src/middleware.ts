@@ -27,7 +27,7 @@ export default async function middleware(req: NextRequest) {
   // origin checks and persistent authentication rate limits in Better Auth.
   if (/^\/api\/(webhooks|cron|internal|auth)(\/|$)/.test(path)) return NextResponse.next();
   if (req.method === 'GET' && /^\/api\/identity\/avatar\/[^/]+$/.test(path)) return NextResponse.next();
-  const protectedRoute = /^\/(workspace|panel|account)(\/|$)/.test(path) || path.startsWith('/api/');
+  const protectedRoute = /^\/(workspace|panel|account|hackathon|hackathon-admin)(\/|$)/.test(path) || path.startsWith('/api/');
   if (!protectedRoute) return NextResponse.next();
   const session = await getAuth().api.getSession({ headers: req.headers });
   if (path.startsWith('/api/')) {

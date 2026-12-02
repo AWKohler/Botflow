@@ -69,7 +69,7 @@
 import { CHECKPOINT_LIB_SOURCE } from "../checkpoints/script";
 import { STEER_LIB_SOURCE } from "../steer-script";
 
-export const OPENCODE_SCRIPTS_VERSION = "18";
+export const OPENCODE_SCRIPTS_VERSION = "19";
 
 export const OPENCODE_BRIDGE_SOURCE = `#!/usr/bin/env node
 /* eslint-disable */
@@ -306,6 +306,11 @@ const ocConfig = {
       // Proxied modes route the provider through /api/internal/llm-proxy
       // with the bfap_ token as the api key; codex-oauth mode has no
       // providerConfig (auth.json carries the real ChatGPT tokens).
+      // A provider OpenCode has no adapter for by name (a hackathon's custom
+      // endpoint) says which one to load.
+      ...(providerConfig && providerConfig.npm
+        ? { npm: providerConfig.npm, name: providerConfig.name || model.providerID }
+        : {}),
       ...(providerConfig && providerConfig.baseURL
         ? {
             options: {

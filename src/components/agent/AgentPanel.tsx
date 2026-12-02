@@ -58,6 +58,8 @@ import { QueueList, type PendingSteer } from './composer/QueueList';
 import { UsageFooter, formatTokenCount } from './composer/UsageFooter';
 import { useImageAttachments } from './hooks/useImageAttachments';
 import { useProviderCreds } from './hooks/useProviderCreds';
+import { useHackathon } from '@/components/hackathon/use-hackathon';
+import { hackathonModelRef, selectHackathonModel } from '@/lib/hackathon/shared';
 import { MessageTimeline } from './timeline/MessageTimeline';
 import { StatusLine } from './timeline/StatusLine';
 
@@ -71,6 +73,8 @@ type ThreadPanelProps = Props & {
   threadId: string;
   /** The thread's model as last known by the thread list. */
   initialModel?: ModelId;
+  /** Set when the thread runs a hackathon model: "default" or a lineup entry id. */
+  initialHackathonModel?: string | null;
   onOpenThreads: () => void;
   onNewChat: () => void;
   /** Most urgent status among the OTHER threads, for the dot on the threads button. */
@@ -175,6 +179,7 @@ function AgentThreadPanel({
   platform = 'web',
   threadId,
   initialModel,
+  initialHackathonModel,
   onOpenThreads,
   onNewChat,
   threadsAttention,
@@ -196,6 +201,10 @@ function AgentThreadPanel({
   const [actions, setActions] = useState<ToolCallData[]>([]);
   const lastAssistantSavedRef = useRef<{ id: string; hash: string } | null>(null);
   const [model, setModel] = useState<ModelId>(initialModel ?? DEFAULT_MODEL_ID);
+  // In a hackathon project a thread can run an entry of the hackathon's
+  // lineup instead of `model` ("default" = whichever entry is the default now).
+  const [hackathonModel, setHackathonModel] = useState<string | null>(initialHackathonModel ?? null);
+  const hackathon = useHackathon(projectId);
   const onThreadChangedRef = useRef(onThreadChanged);
   onThreadChangedRef.current = onThreadChanged;
   /** Clear this thread's unread dot for the current user. */
@@ -415,7 +424,35 @@ function AgentThreadPanel({
   // the user picks a different model, the agent flips silently. Credentials
   // pick the MODE (codex-oauth / byok / platform via the LLM proxy); the
   // backend itself is fully determined by model + platform + flag.
-  const derivedBackend = useMemo(
+  // --- Hackathon models ---
+  // While this project's hackathon is on (clock running or paused) and this
+  // user is a contestant, the thread runs a lineup entry: the one it picked,
+  // or the default (selectHackathonModel; the server applies the same rule
+  // and is the one that decides). The lineup comes from a poll, so a model
+  // the organizer switches on, off or swaps shows up here within seconds.
+  const hackathonState = hackathon.state;
+  const hackathonOn = Boolean(
+    hackathonState.hackathon &&
+      hackathonState.projectInHackathon &&
+      hackathonState.me?.status === 'active' &&
+      (hackathonState.hackathon.status === 'live' || hackathonState.hackathon.status === 'paused'),
+  );
+  const hackathonSelection = useMemo(
+    () =>
+      hackathonOn && hackathonState.hackathon
+        ? selectHackathonModel({
+            stored: hackathonModel ? hackathonModelRef(hackathonModel) : model,
+            models: hackathonState.models,
+            defaultModelId: hackathonState.defaultModelId,
+            allowPersonalModels: hackathonState.hackathon.allowPersonalModels,
+          })
+        : null,
+    [hackathonOn, hackathonState.hackathon, hackathonState.models, hackathonState.defaultModelId, hackathonModel, model],
+  );
+  const hackathonEntry = hackathonSelection?.kind === 'hackathon' ? hackathonSelection.model : null;
+  const hackathonPaused = hackathonState.hackathon?.status === 'paused';
+
+  const personalBackend = useMemo(
     () =>
       deriveAgentBackend({
         model,
@@ -446,7 +483,20 @@ function AgentThreadPanel({
       userTier,
     ],
   );
+  // A hackathon entry names its own agent and needs none of this user's
+  // credentials or plan.
+  const derivedBackend = useMemo((): ReturnType<typeof deriveAgentBackend> => {
+    if (hackathonEntry) {
+      if (hackathonPaused) return { backend: hackathonEntry.harness, runnable: false, reason: 'hackathon_paused' };
+      if (hackathonEntry.exhausted) return { backend: hackathonEntry.harness, runnable: false, reason: 'hackathon_used_up' };
+      return { backend: hackathonEntry.harness, runnable: true, reason: 'hackathon' };
+    }
+    if (hackathonSelection?.kind === 'none') return { backend: 'opencode', runnable: false, reason: 'hackathon_no_models' };
+    return personalBackend;
+  }, [hackathonEntry, hackathonPaused, hackathonSelection?.kind, personalBackend]);
   const agentBackend = derivedBackend.backend;
+  const supportsImages = hackathonEntry ? hackathonEntry.supportsImages : modelSupportsImages(model);
+  const modelLabel = hackathonEntry ? hackathonEntry.label : MODEL_CONFIGS[model].displayName;
 
   // Claude Code running on the user's Claude subscription (OAuth) — the only
   // case where turns consume their Claude plan instead of platform credits
@@ -495,7 +545,9 @@ function AgentThreadPanel({
   const maxTokens =
     derivedBackend.backend === 'codex' && claudeCodeUsage?.contextWindow && claudeCodeUsage.contextWindow > 0
       ? claudeCodeUsage.contextWindow
-      : effectiveContextTokens(model, derivedBackend.backend === 'claude-code');
+      : hackathonEntry
+        ? hackathonEntry.contextTokens
+        : effectiveContextTokens(model, derivedBackend.backend === 'claude-code');
 
   // --- First message tracking ---
   const [hasAgentResponded, setHasAgentResponded] = useState(false);
@@ -551,7 +603,9 @@ function AgentThreadPanel({
   providerLabelRef.current =
     derivedBackend.reason === 'codex_oauth_opencode'
       ? "OpenAI's ChatGPT service"
-      : PROVIDER_DISPLAY_NAME[MODEL_CONFIGS[model].provider] ?? 'The model provider';
+      : hackathonEntry
+        ? hackathonEntry.label
+        : PROVIDER_DISPLAY_NAME[MODEL_CONFIGS[model].provider] ?? 'The model provider';
 
   // --- Stable transport ref (v6) ---
   // Endpoint is chosen per-request from the derived agent backend (see
@@ -1343,6 +1397,9 @@ function AgentThreadPanel({
         if (typeof data?.model === 'string') {
           setModel(resolveModelId(data.model));
         }
+        if (data && 'hackathonModel' in data) {
+          setHackathonModel(typeof data.hackathonModel === 'string' ? data.hackathonModel : null);
+        }
         if (Array.isArray(data?.messages)) {
           setMessages(data.messages);
           const ids = new Set<string>();
@@ -1619,8 +1676,8 @@ function AgentThreadPanel({
     }
 
     // Warn if model doesn't support images but images are attached
-    if (hasImages && !modelSupportsImages(model)) {
-      toast({ title: `${MODEL_CONFIGS[model].displayName} doesn't support images — images will be ignored` });
+    if (hasImages && !supportsImages) {
+      toast({ title: `${modelLabel} doesn't support images — images will be ignored` });
     }
 
     // Busy thread (this viewer's turn or anyone's) → the message waits in
@@ -1658,7 +1715,7 @@ function AgentThreadPanel({
     sendMessage({ text, files: fileParts.length > 0 ? fileParts : undefined });
     setInput('');
     removePromptFromUrl();
-  }, [model, derivedBackend.runnable, derivedBackend.reason, isAgentWorking, input, pendingImages.length, images, sendMessage, removePromptFromUrl, toast, enqueueOnServer, steerNow]);
+  }, [supportsImages, modelLabel, derivedBackend.runnable, derivedBackend.reason, isAgentWorking, input, pendingImages.length, images, sendMessage, removePromptFromUrl, toast, enqueueOnServer, steerNow]);
 
   const onFormSubmit = useCallback((e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -2047,7 +2104,7 @@ function AgentThreadPanel({
           />
 
           {/* Attach image button */}
-          {modelSupportsImages(model) && (
+          {supportsImages && (
             <button
               type="button"
               onClick={() => images.fileInputRef.current?.click()}
@@ -2062,7 +2119,7 @@ function AgentThreadPanel({
           {/* Simulator screenshot button — swift projects only. Grabs the live
               simulator frame and attaches it like an upload. Grayed out when
               the simulator isn't running. */}
-          {isSwift && modelSupportsImages(model) && (
+          {isSwift && supportsImages && (
             <button
               type="button"
               onClick={images.captureSimShot}
@@ -2082,6 +2139,34 @@ function AgentThreadPanel({
             <ModelSelector
               className="min-w-0"
               value={model}
+              hackathon={
+                hackathonOn && hackathonState.hackathon
+                  ? {
+                      name: hackathonState.hackathon.name,
+                      models: hackathonState.models,
+                      selectedId: hackathonEntry?.id ?? null,
+                      exclusive: !hackathonState.hackathon.allowPersonalModels,
+                      onSelect: async (entryId) => {
+                        try {
+                          const res = await fetch(
+                            `/api/projects/${encodeURIComponent(projectId)}/threads/${encodeURIComponent(threadId)}`,
+                            {
+                              method: 'PATCH',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ hackathonModel: entryId }),
+                            },
+                          );
+                          if (res.ok) {
+                            setHackathonModel(entryId);
+                            onThreadChanged();
+                          } else toast({ title: 'Failed to change model' });
+                        } catch {
+                          toast({ title: 'Failed to change model' });
+                        }
+                      },
+                    }
+                  : null
+              }
               onChange={async (next) => {
                 // The model belongs to THIS thread only.
                 const patchModel = () =>
@@ -2109,6 +2194,8 @@ function AgentThreadPanel({
                   }
                   if (res.ok) {
                     setModel(next);
+                    // One of the user's own models replaces a hackathon pick.
+                    setHackathonModel(null);
                     onThreadChanged();
                   } else toast({ title: 'Failed to change model' });
                 } catch {
@@ -2221,7 +2308,8 @@ function AgentThreadPanel({
           maxTokens={maxTokens}
           compacting={isCompacting}
           claudePlan={usesClaudePlan ? claudePlanUsage : null}
-          creditPct={creditPct}
+          // A hackathon model spends none of the user's credits.
+          creditPct={hackathonEntry ? null : creditPct}
         />
       </form>
 
@@ -2326,7 +2414,7 @@ export function AgentPanel({ className, projectId, initialPrompt, platform = 'we
       setSheetOpen(false);
       return;
     }
-    const t = await create(currentThread?.model);
+    const t = await create(currentThread?.model, currentThread?.hackathonModel);
     if (t) selectThread(t.id);
     else toast({ title: 'Could not start a new chat' });
   }, [currentThread, create, selectThread, toast]);
@@ -2444,6 +2532,7 @@ export function AgentPanel({ className, projectId, initialPrompt, platform = 'we
           initialPrompt={currentThreadId === initialPromptThreadRef.current ? initialPrompt : undefined}
           threadId={currentThreadId}
           initialModel={currentThread?.model}
+          initialHackathonModel={currentThread?.hackathonModel}
           onOpenThreads={() => setSheetOpen(true)}
           onNewChat={() => void handleNewChat()}
           threadsAttention={attention}

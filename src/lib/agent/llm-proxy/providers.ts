@@ -20,7 +20,8 @@ export type LlmProxyProvider =
   | "together"
   | "google"
   | "xai"
-  | "codex";
+  | "codex"
+  | "custom";
 
 export type UsageDialect =
   | "anthropic"
@@ -161,6 +162,22 @@ export const LLM_PROXY_PROVIDERS: Record<LlmProxyProvider, LlmProxyProviderSpec>
     byokCredField: null,
     supportsOauth: true,
     dialectForPath: () => "openai-responses",
+    clockHeuristic: false,
+    sandboxBasePath: "",
+  },
+  // A server a hackathon's admin named (src/lib/hackathon/proxy.ts): the
+  // upstream base is the lineup entry's, not a constant, and only tokens
+  // minted for a hackathon model may use it. Each agent appends its own path:
+  // OpenCode chat/completions, Codex responses, Claude Code v1/messages.
+  custom: {
+    upstreamBase: "",
+    pathAllowlist: /^(chat\/completions|responses(\/compact)?|v1\/messages(\/count_tokens)?)$/,
+    authStyle: "bearer",
+    platformKeyEnv: null,
+    byokCredField: null,
+    supportsOauth: false,
+    dialectForPath: (path) =>
+      path === "chat/completions" ? "openai-chat" : path.startsWith("responses") ? "openai-responses" : "anthropic",
     clockHeuristic: false,
     sandboxBasePath: "",
   },

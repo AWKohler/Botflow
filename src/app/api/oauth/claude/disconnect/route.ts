@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { auth } from '@/lib/auth/server';
-import { clearUserCredentials } from '@/lib/user-credentials';
+import { disconnectClaude } from '@/lib/oauth/claude-connect';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -10,11 +10,7 @@ export async function POST() {
     const { userId } = await auth();
     if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
-    await clearUserCredentials(userId, [
-      'claudeOAuthAccessToken',
-      'claudeOAuthRefreshToken',
-      'claudeOAuthExpiresAt',
-    ]);
+    await disconnectClaude(userId);
 
     return NextResponse.json({ ok: true });
   } catch (e) {

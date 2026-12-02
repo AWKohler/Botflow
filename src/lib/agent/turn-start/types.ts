@@ -1,6 +1,7 @@
 import type { UIMessage } from "ai";
 import type { Project } from "@/db/schema";
 import type { Thread } from "../threads";
+import type { HackathonTurn } from "@/lib/hackathon/turn";
 
 /** Everything a turn starter needs, already authenticated and authorized. */
 export interface TurnStartContext {
@@ -20,6 +21,12 @@ export interface TurnStartContext {
    *  (shared project), it refuses unless the client already showed that.
    *  Absent on server-started (queued) turns, which therefore refuse too. */
   expectedRoutingReason?: string;
+  /**
+   * Set (only by startAgentTurn) when the turn runs on a hackathon's lineup
+   * entry: the entry decides the model and who pays, and the starter skips
+   * everything about the user's own credentials, tier and credits.
+   */
+  hackathon?: HackathonTurn;
 }
 
 export type TurnStartResult =

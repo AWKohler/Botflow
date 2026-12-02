@@ -10,6 +10,7 @@ import { clearClaudeCodeSessionId } from '@/lib/agent/claude-code/session-store'
 import { clearOpenCodeSessionId } from '@/lib/agent/opencode/session-store';
 import { clearCodexSessionId } from '@/lib/agent/codex/session-store';
 import { clearUndoRecord, notRolledBack } from '@/lib/agent/checkpoints/undo-store';
+import { hackathonModelOf } from '@/lib/hackathon/threads';
 
 // Chat endpoints are IO-bound and may stream/persist large payloads; extend limits
 export const maxDuration = 300;
@@ -75,6 +76,7 @@ export async function GET(req: NextRequest) {
       threadId: thread.id,
       sessionId: thread.id,
       model: threadModel(thread, access.project),
+      hackathonModel: hackathonModelOf(thread.model),
       title: thread.title,
       messages,
       currentSegmentId,

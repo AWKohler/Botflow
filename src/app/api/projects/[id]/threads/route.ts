@@ -15,6 +15,7 @@ import { listQueue } from '@/lib/agent/thread-queue';
 import { getUndoRecord } from '@/lib/agent/checkpoints/undo-store';
 import { getProjectPeople, notePresence, threadViewers } from '@/lib/agent/thread-presence';
 import { isAcceptedModelInput, isModelDisabled, resolveModelId } from '@/lib/agent/models';
+import { hackathonModelOf, hackathonRefForThread } from '@/lib/hackathon/threads';
 
 export const dynamic = 'force-dynamic';
 
@@ -53,16 +54,24 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
     if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     const access = await requireProjectAccess(id, userId);
     if (!access) return NextResponse.json({ error: 'Not found' }, { status: 404 });
-    const body = (await req.json().catch(() => ({}))) as { model?: string };
+    const body = (await req.json().catch(() => ({}))) as { model?: string; hackathonModel?: string };
     if (body.model && (!isAcceptedModelInput(body.model) || isModelDisabled(resolveModelId(body.model)))) {
       return NextResponse.json({ error: 'Invalid model' }, { status: 400 });
     }
-    const thread = await createThread(access.project, userId, body.model ? resolveModelId(body.model) : null);
+    // A hackathon model wins over `model` (which older code sends alongside).
+    let picked: string | null = body.model ? resolveModelId(body.model) : null;
+    if (body.hackathonModel !== undefined) {
+      const ref = await hackathonRefForThread(id, body.hackathonModel);
+      if (!ref) return NextResponse.json({ error: 'Invalid model' }, { status: 400 });
+      picked = ref;
+    }
+    const thread = await createThread(access.project, userId, picked);
     return NextResponse.json({
       thread: {
         id: thread.id,
         title: thread.title,
         model: threadModel(thread, access.project),
+        hackathonModel: hackathonModelOf(thread.model),
         status: 'idle',
         unread: false,
         createdBy: thread.createdBy,

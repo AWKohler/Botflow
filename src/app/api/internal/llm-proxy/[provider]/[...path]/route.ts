@@ -23,6 +23,10 @@
  *   inject   — platform env key / user BYOK key / fresh OAuth access token
  *              (anthropic; refresh happens server-side mid-turn). Real
  *              credentials never leave this process.
+ *   hackathon — a hackathon model's token names a lineup entry instead of a
+ *              credential mode: the entry is looked up on every request
+ *              (src/lib/hackathon/proxy.ts), which decides the model, the
+ *              credential, the upstream and the budget, and takes the usage.
  *   forward  — streaming passthrough; the response is tee'd — the client
  *              branch is returned untouched, the meter branch feeds the
  *              usage parser (+ clock heuristic for passively-caching
@@ -58,6 +62,18 @@ import { chatgptAccountId, getFreshCodexCredentials } from "@/lib/codex-oauth";
 import { getUserCredentials } from "@/lib/user-credentials";
 import { getUserTier } from "@/lib/tier";
 import { enforce, identifierFor } from "@/lib/rate-limit";
+import { hackathonErrorText } from "@/lib/agent/failures";
+import {
+  createHackathonSettlement,
+  estimateRequestMicros,
+  fetchHackathonUpstream,
+  hackathonBodyHooks,
+  loadHackathonProxyContext,
+  prepareHackathonUpstream,
+  reserveHackathonRequest,
+  type HackathonProxyContext,
+  type HackathonUpstream,
+} from "@/lib/hackathon/proxy";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -110,8 +126,14 @@ async function proxy(
   const spec = LLM_PROXY_PROVIDERS[provider];
   const subpath = (path ?? []).join("/");
 
+  // A custom endpoint answers in whichever dialect its agent speaks, so
+  // errors are shaped by the path's dialect there, not by the provider name.
+  const dialect = spec.dialectForPath(subpath);
+  const errorAs: LlmProxyProvider =
+    provider === "custom" ? (dialect === "anthropic" ? "anthropic" : "openai") : provider;
+
   if (!spec.pathAllowlist.test(subpath)) {
-    return dialectErrorResponse(provider, 404, "Unknown proxy path", "not_found");
+    return dialectErrorResponse(errorAs, 404, "Unknown proxy path", "not_found");
   }
 
   // Token may arrive under any of the three auth vocabularies depending on
@@ -124,10 +146,14 @@ async function proxy(
     "";
   const binding = await resolveLlmProxyToken(candidate);
   if (!binding) {
-    return dialectErrorResponse(provider, 401, "Invalid or expired Botflow proxy token", "invalid_api_key");
+    return dialectErrorResponse(errorAs, 401, "Invalid or expired Botflow proxy token", "invalid_api_key");
   }
   if (binding.provider !== provider) {
-    return dialectErrorResponse(provider, 401, "Proxy token not valid for this provider", "invalid_api_key");
+    return dialectErrorResponse(errorAs, 401, "Proxy token not valid for this provider", "invalid_api_key");
+  }
+  // Only a hackathon model's token may reach an admin-named endpoint.
+  if (provider === "custom" && binding.credMode !== "hackathon") {
+    return dialectErrorResponse(errorAs, 401, "Proxy token not valid for this provider", "invalid_api_key");
   }
   touchLlmProxyToken(candidate).catch(() => {});
 
@@ -138,27 +164,41 @@ async function proxy(
   if (blocked) return blocked;
 
   const isPlatform = binding.credMode === "platform";
-  const dialect = spec.dialectForPath(subpath);
   const hasBody = req.method !== "GET" && req.method !== "HEAD";
+
+  // A hackathon model: the lineup entry as it is right now decides everything
+  // below (it may have been swapped, switched off or paused since the turn began).
+  let hackathon: HackathonProxyContext | null = null;
+  if (binding.credMode === "hackathon") {
+    const loaded = await loadHackathonProxyContext(binding, provider);
+    if (!loaded.ok) {
+      return dialectErrorResponse(errorAs, loaded.status, hackathonErrorText(loaded.message), "invalid_request_error");
+    }
+    hackathon = loaded.ctx;
+  }
 
   // ── Body rewrite + billing pre-flight ────────────────────────────────────
   let outboundBody: string | null = null;
   let observedModel: string | null = null;
   let reserved = 0;
+  let hackathonReserved = 0;
 
   if (hasBody) {
     const raw = await req.text();
     // Codex only ever uses the turn's model (compaction included), so its
     // allowlist is enforced too: a copied token can't pick other models.
-    const enforceAllowlist = isPlatform || provider === "codex";
+    // A hackathon entry settles the model itself (its hooks), and its
+    // Botflow-key requests are capped like any platform request.
+    const enforceAllowlist = !hackathon && (isPlatform || provider === "codex");
     const rewritten = rewriteRequestBody(raw, {
       dialect,
       enforceModelAllowlist: enforceAllowlist ? binding.modelAllowlist : null,
-      capOutputTokens: isPlatform ? PLATFORM_MAX_OUTPUT_TOKENS : null,
+      capOutputTokens: isPlatform || hackathon?.entry.source === "platform" ? PLATFORM_MAX_OUTPUT_TOKENS : null,
       anthropicMessagesCall: provider === "anthropic" && subpath === "v1/messages",
+      ...(hackathon ? hackathonBodyHooks(hackathon, binding, dialect, subpath) : {}),
     });
     if ("rejected" in rewritten) {
-      return dialectErrorResponse(provider, 403, rewritten.rejected, "invalid_request_error");
+      return dialectErrorResponse(errorAs, 403, rewritten.rejected, "invalid_request_error");
     }
     outboundBody = rewritten.body;
     observedModel = rewritten.model;
@@ -167,12 +207,13 @@ async function proxy(
     if (dialect === "google") {
       const urlModel = GOOGLE_MODEL_RE.exec(subpath)?.[1] ?? null;
       observedModel = urlModel;
-      if (isPlatform && urlModel && !binding.modelAllowlist.includes(urlModel)) {
+      const urlAllowlist = hackathon ? [hackathon.entry.apiModelId] : isPlatform ? binding.modelAllowlist : null;
+      if (urlAllowlist && urlModel && !urlAllowlist.includes(urlModel)) {
         return dialectErrorResponse(
           provider, 403, `Model ${urlModel} is not permitted for this turn`, "invalid_request_error",
         );
       }
-    } else if (!enforceAllowlist && observedModel && !binding.modelAllowlist.includes(observedModel)) {
+    } else if (!hackathon && !enforceAllowlist && observedModel && !binding.modelAllowlist.includes(observedModel)) {
       // Advisory only on personal creds — CC runs background models there.
       console.log(JSON.stringify({
         tag: "llm-proxy", event: "model_off_allowlist_advisory",
@@ -191,9 +232,23 @@ async function proxy(
       }
       reserved = reservation.reserved;
     }
+
+    if (hackathon) {
+      const reservation = await reserveHackathonRequest(
+        hackathon,
+        binding.userId,
+        estimateRequestMicros(hackathon.entry, raw.length, rewritten.effectiveMaxOutput),
+      );
+      if (!reservation.ok) {
+        return dialectErrorResponse(errorAs, 402, hackathonErrorText(reservation.message), "insufficient_quota");
+      }
+      hackathonReserved = reservation.reserved;
+    }
   }
 
-  const settle = createSettlement(binding, reserved);
+  const settle = hackathon
+    ? createHackathonSettlement(hackathon, binding.userId, hackathonReserved)
+    : createSettlement(binding, reserved);
 
   // ── Credential injection ──────────────────────────────────────────────────
   const headers = new Headers();
@@ -204,7 +259,17 @@ async function proxy(
   });
   if (outboundBody !== null) headers.set("content-type", "application/json");
 
-  if (binding.credMode === "oauth" && provider === "codex") {
+  let hackathonUpstream: HackathonUpstream | null = null;
+  if (hackathon) {
+    const prepared = await prepareHackathonUpstream(
+      hackathon, provider, subpath, req.nextUrl.search, dialect, binding.userId, headers,
+    );
+    if (!prepared.ok) {
+      await settle(null, observedModel);
+      return dialectErrorResponse(errorAs, prepared.status, hackathonErrorText(prepared.message), "invalid_api_key");
+    }
+    hackathonUpstream = prepared;
+  } else if (binding.credMode === "oauth" && provider === "codex") {
     // The user's ChatGPT plan, refreshed server-side (a long turn survives an
     // expiry without the sandbox noticing). The ChatGPT backend also needs
     // the account the plan belongs to.
@@ -272,12 +337,18 @@ async function proxy(
     // quick retries before reaching the agent — see upstream-retry.ts.
     upstream = await fetchWithUpstreamRetry(
       () =>
-        fetch(url, {
-          method: req.method,
-          headers,
-          ...(outboundBody !== null ? { body: outboundBody } : {}),
-          redirect: "manual",
-        }),
+        hackathonUpstream
+          ? fetchHackathonUpstream(hackathonUpstream, {
+              method: req.method,
+              headers,
+              ...(outboundBody !== null ? { body: outboundBody } : {}),
+            })
+          : fetch(url, {
+              method: req.method,
+              headers,
+              ...(outboundBody !== null ? { body: outboundBody } : {}),
+              redirect: "manual",
+            }),
       {
         onRetry: ({ attempt, status, delayMs }) =>
           console.warn(
@@ -288,7 +359,12 @@ async function proxy(
   } catch (err) {
     console.error("[llm-proxy] upstream fetch failed:", err);
     await settle(null, observedModel);
-    return dialectErrorResponse(provider, 502, "Upstream request failed", "api_error");
+    return dialectErrorResponse(
+      errorAs,
+      502,
+      hackathonUpstream?.relay ? "The hackathon's relay computer couldn't be reached" : "Upstream request failed",
+      "api_error",
+    );
   }
 
   const respHeaders = new Headers();
@@ -305,6 +381,7 @@ async function proxy(
     path: subpath,
     method: req.method,
     credMode: binding.credMode,
+    ...(hackathon ? { hackathonId: hackathon.hackathon.id, hackathonModel: hackathon.entry.id, relay: Boolean(hackathonUpstream?.relay) } : {}),
     projectId: binding.projectId,
     turnId: binding.turnId,
     status: upstream.status,
