@@ -6,14 +6,11 @@
  * without dragging server modules along. The route maps `byokCredField` onto
  * getUserCredentials() and handles the anthropic OAuth refresh itself.
  *
- * NOTE there is deliberately NO `codex` entry: opencode 1.17.13's
- * ChatGPT-plan plugin hardcodes its endpoint (the codexApiEndpoint option is
- * not wireable from config) and self-refreshes against auth.openai.com — a
- * proxy token in its auth slot would leak to OpenAI's token endpoint. Codex
- * OAuth is the one documented stay-in-sandbox exception; see
- * docs/features/llm-proxy.md. Adding the entry (upstream
- * https://chatgpt.com/backend-api/codex, bearer auth, openai-responses
- * dialect) is all it would take once upstream makes the endpoint wireable.
+ * `codex` is the ChatGPT-plan backend, used by the Codex CLI agent
+ * (src/lib/agent/codex/). The CLI is configured with a custom model provider
+ * whose base URL is this proxy and whose key is the turn's bfap_ token; the
+ * proxy swaps in the user's ChatGPT access token and account id. OAuth only:
+ * there is no platform key or API key for it.
  */
 
 export type LlmProxyProvider =
@@ -22,7 +19,8 @@ export type LlmProxyProvider =
   | "fireworks"
   | "together"
   | "google"
-  | "xai";
+  | "xai"
+  | "codex";
 
 export type UsageDialect =
   | "anthropic"
@@ -42,17 +40,20 @@ export interface LlmProxyProviderSpec {
    *  bfap_ token under a different header — the route accepts all three and
    *  strips them all before forwarding.) */
   authStyle: LlmProxyAuthStyle;
-  /** process.env key holding the platform's server key. */
-  platformKeyEnv: string;
-  /** getUserCredentials() field holding the user's BYOK key. */
+  /** process.env key holding the platform's server key (null: no platform
+   *  mode for this provider). */
+  platformKeyEnv: string | null;
+  /** getUserCredentials() field holding the user's BYOK key (null: none). */
   byokCredField:
     | "anthropicApiKey"
     | "openaiApiKey"
     | "fireworksApiKey"
     | "togetherApiKey"
     | "googleApiKey"
-    | "xaiApiKey";
-  /** Only anthropic supports oauth credMode (Claude plans via Claude Code). */
+    | "xaiApiKey"
+    | null;
+  /** oauth credMode: anthropic (Claude plans via Claude Code) and codex
+   *  (ChatGPT plans via the Codex CLI). */
   supportsOauth: boolean;
   /** Usage dialect by request path. */
   dialectForPath: (path: string) => UsageDialect;
@@ -148,6 +149,20 @@ export const LLM_PROXY_PROVIDERS: Record<LlmProxyProvider, LlmProxyProviderSpec>
       path === "v1/responses" ? "openai-responses" : "openai-chat",
     clockHeuristic: false,
     sandboxBasePath: "/v1",
+  },
+  // ChatGPT plan, for the Codex CLI. Codex posts Responses API requests to
+  // <base>/responses (verified against codex-cli 0.169/0.172 with a custom
+  // provider); /responses/compact is its remote compaction.
+  codex: {
+    upstreamBase: "https://chatgpt.com/backend-api/codex",
+    pathAllowlist: /^responses(\/compact)?$/,
+    authStyle: "bearer",
+    platformKeyEnv: null,
+    byokCredField: null,
+    supportsOauth: true,
+    dialectForPath: () => "openai-responses",
+    clockHeuristic: false,
+    sandboxBasePath: "",
   },
 };
 

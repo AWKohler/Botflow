@@ -9,13 +9,25 @@
 import { http, HttpResponse } from "msw";
 import { describe, expect, test, vi } from "vitest";
 import { getUserCredentials, setUserCredentials } from "@/lib/user-credentials";
+
+// Lets a test make the save after a refresh fail.
+const saves = vi.hoisted(() => ({ failing: false }));
+vi.mock("@/lib/user-credentials", async (orig) => {
+  const real = await orig<typeof import("@/lib/user-credentials")>();
+  return {
+    ...real,
+    setUserCredentials: async (...args: Parameters<typeof real.setUserCredentials>) => {
+      if (saves.failing) throw new Error("metadata store unavailable");
+      return real.setUserCredentials(...args);
+    },
+  };
+});
 import { createUser } from "@/test/auth";
 import { setupTestDb } from "@/test/db";
 import { server } from "@/test/network";
 import {
   codexNeedsRefresh,
   getFreshCodexCredentials,
-  shouldAdoptSandboxCodexAuth,
 } from "./codex-oauth";
 
 setupTestDb();
@@ -29,34 +41,6 @@ const EXPIRED = {
   codexOAuthExpiresAt: NOW - HOUR,
 };
 
-describe("shouldAdoptSandboxCodexAuth", () => {
-  test("adopts a NEWER pair OpenCode rotated mid-turn", () => {
-    expect(
-      shouldAdoptSandboxCodexAuth(
-        { access: "a2", refresh: "r2", expires: NOW + 10 * 24 * HOUR },
-        { refreshToken: "r1", expiresAt: NOW + HOUR },
-      ),
-    ).toBe(true);
-  });
-
-  test("never adopts the older pair left in the sandbox after a refresh or a fresh sign-in", () => {
-    // The incident: the sandbox still holds the pre-rotation pair (expired);
-    // the stored pair is the new one from the sign-in.
-    expect(
-      shouldAdoptSandboxCodexAuth(
-        { access: "old-access", refresh: "dead-refresh", expires: NOW - HOUR },
-        { refreshToken: "fresh-refresh", expiresAt: NOW + 10 * 24 * HOUR },
-      ),
-    ).toBe(false);
-  });
-
-  test("ignores identical, incomplete, or missing sandbox auth", () => {
-    const stored = { refreshToken: "r1", expiresAt: NOW + HOUR };
-    expect(shouldAdoptSandboxCodexAuth({ access: "a", refresh: "r1", expires: NOW + 9 * HOUR }, stored)).toBe(false);
-    expect(shouldAdoptSandboxCodexAuth({ refresh: "r2", expires: NOW + 9 * HOUR }, stored)).toBe(false);
-    expect(shouldAdoptSandboxCodexAuth(null, stored)).toBe(false);
-  });
-});
 
 describe("codexNeedsRefresh", () => {
   test("refreshes within 5 minutes of expiry, not before; unknown expiry never forces it", () => {
@@ -89,6 +73,7 @@ describe("getFreshCodexCredentials", () => {
 
   test("a refresh returns the WHOLE rotated set, never the old refresh token or expiry", async () => {
     await createUser({ id: "u1" });
+    await setUserCredentials("u1", EXPIRED);
     const called = mockRefresh(200, { access_token: "a2", refresh_token: "r2", expires_in: 864000 });
 
     const out = await getFreshCodexCredentials(EXPIRED, "u1");
@@ -109,11 +94,32 @@ describe("getFreshCodexCredentials", () => {
     expect(stored.codexOAuthExpiresAt).toBe(out?.expiresAt);
   });
 
-  test("the rotated set survives a failed save, so the turn still works", async () => {
-    // No createUser: saving to a missing user fails after the rotation.
-    mockRefresh(200, { access_token: "a2", refresh_token: "r2", expires_in: 864000 });
-    const out = await getFreshCodexCredentials(EXPIRED, "no-such-user");
-    expect(out?.refreshToken).toBe("r2");
+  test("the rotated set survives a failed save, and the next request uses it instead of refreshing again", async () => {
+    await createUser({ id: "u-save" });
+    await setUserCredentials("u-save", EXPIRED);
+    const called = mockRefresh(200, { access_token: "a2", refresh_token: "r2", expires_in: 864000 });
+    saves.failing = true;
+    try {
+      const out = await getFreshCodexCredentials(EXPIRED, "u-save");
+      expect(out?.refreshToken).toBe("r2");
+      // Still the old pair in the store, but the rescued copy wins.
+      const again = await getFreshCodexCredentials(await getUserCredentials("u-save"), "u-save");
+      expect(again).toMatchObject({ accessToken: "a2", refreshToken: "r2" });
+      expect(called).toHaveBeenCalledTimes(1);
+    } finally {
+      saves.failing = false;
+    }
+  });
+
+  test("a caller holding stale credentials never sends the already-used refresh token", async () => {
+    await createUser({ id: "u-stale" });
+    await setUserCredentials("u-stale", EXPIRED);
+    const called = mockRefresh(200, { access_token: "a2", refresh_token: "r2", expires_in: 864000 });
+    const stale = await getUserCredentials("u-stale"); // read before A refreshes
+    await getFreshCodexCredentials(stale, "u-stale"); // A refreshes r1 → r2
+    const out = await getFreshCodexCredentials(stale, "u-stale"); // B, later, with r1 in hand
+    expect(called).toHaveBeenCalledTimes(1);
+    expect(out).toMatchObject({ accessToken: "a2", refreshToken: "r2" });
   });
 
   test("a rejected refresh returns null, never the expired token", async () => {
@@ -141,8 +147,10 @@ describe("getFreshCodexCredentials", () => {
   });
 
   test.each([429, 500, 503])("an OpenAI %i keeps the existing set rather than forcing a reconnect", async (status) => {
+    await createUser({ id: `u-${status}` });
+    await setUserCredentials(`u-${status}`, EXPIRED);
     mockRefresh(status, { error: "unavailable" });
-    expect(await getFreshCodexCredentials(EXPIRED, "user")).toEqual({
+    expect(await getFreshCodexCredentials(EXPIRED, `u-${status}`)).toEqual({
       accessToken: "a1",
       refreshToken: "r1",
       expiresAt: EXPIRED.codexOAuthExpiresAt,
@@ -150,13 +158,17 @@ describe("getFreshCodexCredentials", () => {
   });
 
   test("a network failure keeps the existing set", async () => {
+    await createUser({ id: "u-net" });
+    await setUserCredentials("u-net", EXPIRED);
     server.use(http.post(TOKEN_URL, () => HttpResponse.error()));
-    expect((await getFreshCodexCredentials(EXPIRED, "user"))?.refreshToken).toBe("r1");
+    expect((await getFreshCodexCredentials(EXPIRED, "u-net"))?.refreshToken).toBe("r1");
   });
 
   test("near expiry with no refresh token asks for a reconnect", async () => {
+    await createUser({ id: "u-norefresh" });
+    await setUserCredentials("u-norefresh", { ...EXPIRED, codexOAuthRefreshToken: null });
     expect(
-      await getFreshCodexCredentials({ ...EXPIRED, codexOAuthRefreshToken: null }, "user"),
+      await getFreshCodexCredentials({ ...EXPIRED, codexOAuthRefreshToken: null }, "u-norefresh"),
     ).toBeNull();
   });
 
@@ -167,5 +179,336 @@ describe("getFreshCodexCredentials", () => {
         "user",
       ),
     ).toBeNull();
+  });
+});
+
+describe("refresh lock", () => {
+  test("parallel requests with an expiring token refresh it once", async () => {
+    const USER_ID = "user_lock";
+    await createUser({ id: USER_ID });
+    await setUserCredentials(USER_ID, EXPIRED);
+    let refreshes = 0;
+    server.use(
+      http.post(TOKEN_URL, async () => {
+        refreshes += 1;
+        await new Promise((r) => setTimeout(r, 50));
+        return HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 3600 });
+      }),
+    );
+    const results = await Promise.all(
+      Array.from({ length: 4 }, async () => getFreshCodexCredentials(await getUserCredentials(USER_ID), USER_ID)),
+    );
+    expect(refreshes).toBe(1);
+    expect(results.every((r) => r?.accessToken === "a2" && r.refreshToken === "r2")).toBe(true);
+  });
+});
+
+describe("chatgptAccountId", () => {
+  test("reads the account id claim from an access token", async () => {
+    const { chatgptAccountId } = await import("./codex-oauth");
+    const payload = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct_9" } })).toString("base64url");
+    expect(chatgptAccountId(`x.${payload}.y`)).toBe("acct_9");
+    expect(chatgptAccountId("not-a-jwt")).toBeNull();
+  });
+});
+
+describe("an unsaved rotation", () => {
+  test("is saved once the store works again, and the copy is dropped", async () => {
+    await createUser({ id: "u-recover" });
+    await setUserCredentials("u-recover", EXPIRED);
+    const called = mockRefreshOnce();
+    saves.failing = true;
+    await getFreshCodexCredentials(EXPIRED, "u-recover");
+    saves.failing = false;
+    // Later, the stored token is (again) near expiry; under the lock the
+    // rescued pair is newer, so it is saved instead of refreshing r1 again.
+    const out = await getFreshCodexCredentials(await getUserCredentials("u-recover"), "u-recover");
+    expect(out).toMatchObject({ accessToken: "a2", refreshToken: "r2" });
+    expect(called).toHaveBeenCalledTimes(1);
+    expect((await getUserCredentials("u-recover")).codexOAuthRefreshToken).toBe("r2");
+  });
+
+  function mockRefreshOnce() {
+    const called = vi.fn();
+    server.use(
+      http.post(TOKEN_URL, async () => {
+        called();
+        return HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 864000 });
+      }),
+    );
+    return called;
+  }
+});
+
+describe("disconnect", () => {
+  test("an unsaved rotation can't bring a disconnected sign-in back", async () => {
+    const { clearUserCredentials } = await import("@/lib/user-credentials");
+    const { clearRescuedCodexCredentials, withCodexSignInLock } = await import("./codex-oauth");
+    await createUser({ id: "u-disc" });
+    await setUserCredentials("u-disc", EXPIRED);
+    server.use(http.post(TOKEN_URL, () => HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 864000 })));
+    saves.failing = true;
+    await getFreshCodexCredentials(EXPIRED, "u-disc"); // leaves an unsaved rotation
+    saves.failing = false;
+    await withCodexSignInLock("u-disc", async (changing) => {
+      await changing();
+      await clearUserCredentials("u-disc", ["codexOAuthAccessToken", "codexOAuthRefreshToken", "codexOAuthExpiresAt", "codexOAuthAccountId"]);
+      await clearRescuedCodexCredentials("u-disc");
+    });
+    // A caller still holding the old (pre-disconnect) credentials gets nothing.
+    expect(await getFreshCodexCredentials(EXPIRED, "u-disc")).toBeNull();
+    expect((await getUserCredentials("u-disc")).codexOAuthAccessToken).toBeNull();
+  });
+});
+
+describe("sign-in changes and refreshes take turns", () => {
+  test("a disconnect waits for a refresh in progress, then wins", async () => {
+    const { clearUserCredentials } = await import("@/lib/user-credentials");
+    const { clearRescuedCodexCredentials, withCodexSignInLock } = await import("./codex-oauth");
+    await createUser({ id: "u-slow" });
+    await setUserCredentials("u-slow", EXPIRED);
+    server.use(
+      http.post(TOKEN_URL, async () => {
+        await new Promise((r) => setTimeout(r, 500));
+        return HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 864000 });
+      }),
+    );
+    const refreshing = getFreshCodexCredentials(EXPIRED, "u-slow");
+    await new Promise((r) => setTimeout(r, 100));
+    await withCodexSignInLock("u-slow", async (changing) => {
+      await changing();
+      await clearUserCredentials("u-slow", ["codexOAuthAccessToken", "codexOAuthRefreshToken", "codexOAuthExpiresAt", "codexOAuthAccountId"]);
+      await clearRescuedCodexCredentials("u-slow");
+    });
+    expect((await refreshing)?.accessToken).toBe("a2");
+    expect((await getUserCredentials("u-slow")).codexOAuthAccessToken).toBeNull();
+    expect(await getFreshCodexCredentials(EXPIRED, "u-slow")).toBeNull();
+  });
+
+  test("a sign-in change that lost its lock writes nothing", async () => {
+    const { redis } = await import("@/lib/redis");
+    const { CodexSignInBusyError, withCodexSignInLock } = await import("./codex-oauth");
+    await createUser({ id: "u-late" });
+    await setUserCredentials("u-late", EXPIRED);
+    const attempt = withCodexSignInLock("u-late", async (changing) => {
+      // The redemption outlived the lock and a disconnect took it.
+      await redis.set("codex-refresh-lock:u-late", "someone-else");
+      await changing();
+      await setUserCredentials("u-late", { codexOAuthAccessToken: "new" });
+    });
+    await expect(attempt).rejects.toBeInstanceOf(CodexSignInBusyError);
+    expect((await getUserCredentials("u-late")).codexOAuthAccessToken).toBe("a1");
+    await redis.del("codex-refresh-lock:u-late");
+  });
+
+  test("a refresh whose lock expired (renewal finds no key) saves nothing", async () => {
+    const { redis } = await import("@/lib/redis");
+    await createUser({ id: "u-exp" });
+    await setUserCredentials("u-exp", EXPIRED);
+    server.use(
+      http.post(TOKEN_URL, async () => {
+        await redis.del("codex-refresh-lock:u-exp");
+        return HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 864000 });
+      }),
+    );
+    expect((await getFreshCodexCredentials(EXPIRED, "u-exp"))?.accessToken).toBe("a2");
+    expect((await getUserCredentials("u-exp")).codexOAuthAccessToken).toBe("a1");
+  });
+
+  test("a Redis error while checking the lock, within its lease, doesn't drop the refreshed pair", async () => {
+    const { redis } = await import("@/lib/redis");
+    await createUser({ id: "u-blip" });
+    await setUserCredentials("u-blip", EXPIRED);
+    server.use(http.post(TOKEN_URL, () => HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 864000 })));
+    const expire = vi.spyOn(redis, "expire").mockRejectedValue(new Error("redis down"));
+    try {
+      expect((await getFreshCodexCredentials(EXPIRED, "u-blip"))?.accessToken).toBe("a2");
+    } finally {
+      expire.mockRestore();
+    }
+    expect((await getUserCredentials("u-blip")).codexOAuthAccessToken).toBe("a2");
+  });
+
+  test("a Redis call that hangs past the lease and then fails counts as lost", async () => {
+    const { redis } = await import("@/lib/redis");
+    const { CodexSignInLockLostError, withCodexSignInLock } = await import("./codex-oauth");
+    await createUser({ id: "u-hang" });
+    await setUserCredentials("u-hang", EXPIRED);
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+    const attempt = withCodexSignInLock("u-hang", async (changing) => {
+      const expire = vi.spyOn(redis, "expire").mockImplementation(async () => {
+        offset += 60_000; // the call hung for a minute
+        throw new Error("redis timeout");
+      });
+      try {
+        await changing();
+      } finally {
+        expire.mockRestore();
+      }
+      await setUserCredentials("u-hang", { codexOAuthAccessToken: "new" });
+    });
+    try {
+      await expect(attempt).rejects.toBeInstanceOf(CodexSignInLockLostError);
+    } finally {
+      now.mockRestore();
+    }
+    expect((await getUserCredentials("u-hang")).codexOAuthAccessToken).toBe("a1");
+    await redis.del("codex-refresh-lock:u-hang");
+  });
+
+  test("a lock check whose reply arrives after the lease counts as lost", async () => {
+    const { redis } = await import("@/lib/redis");
+    const { CodexSignInLockLostError, withCodexSignInLock } = await import("./codex-oauth");
+    await createUser({ id: "u-late-ok" });
+    await setUserCredentials("u-late-ok", EXPIRED);
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+    const realGet = redis.get.bind(redis);
+    const attempt = withCodexSignInLock("u-late-ok", async (changing) => {
+      const get = vi.spyOn(redis, "get").mockImplementation(async (k: string) => {
+        const v = await realGet(k);
+        offset += 60_000; // our token, but the reply took a minute
+        return v;
+      });
+      try {
+        await changing();
+      } finally {
+        get.mockRestore();
+      }
+      await setUserCredentials("u-late-ok", { codexOAuthAccessToken: "new" });
+    });
+    try {
+      await expect(attempt).rejects.toBeInstanceOf(CodexSignInLockLostError);
+    } finally {
+      now.mockRestore();
+    }
+    expect((await getUserCredentials("u-late-ok")).codexOAuthAccessToken).toBe("a1");
+    await redis.del("codex-refresh-lock:u-late-ok");
+  });
+
+  test("releasing the lock never deletes one someone else took meanwhile", async () => {
+    const { redis } = await import("@/lib/redis");
+    const { withCodexSignInLock } = await import("./codex-oauth");
+    await withCodexSignInLock("u-rel", async () => {
+      await redis.set("codex-refresh-lock:u-rel", "someone-else");
+    });
+    expect(await redis.get("codex-refresh-lock:u-rel")).toBe("someone-else");
+    await redis.del("codex-refresh-lock:u-rel");
+    // Our own lock is released.
+    await withCodexSignInLock("u-rel", async () => {});
+    expect(await redis.get("codex-refresh-lock:u-rel")).toBeNull();
+  });
+
+  test("a refresh whose reads outlived its lock never sends the refresh token", async () => {
+    const { redis } = await import("@/lib/redis");
+    await createUser({ id: "u-slowread" });
+    await setUserCredentials("u-slowread", EXPIRED);
+    const calls = vi.fn();
+    server.use(http.post(TOKEN_URL, () => { calls(); return HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 864000 }); }));
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+    const realGet = redis.get.bind(redis);
+    const get = vi.spyOn(redis, "get").mockImplementation(async (k: string) => {
+      // The rescue-copy read stalls past the lease; someone else takes the lock.
+      if (k.startsWith("codex-rotated:")) {
+        offset += 60_000;
+        await redis.set("codex-refresh-lock:u-slowread", "someone-else");
+      }
+      return realGet(k);
+    });
+    try {
+      expect((await getFreshCodexCredentials(EXPIRED, "u-slowread"))?.accessToken).toBe("a1");
+    } finally {
+      get.mockRestore();
+      now.mockRestore();
+    }
+    expect(calls).not.toHaveBeenCalled();
+    await redis.del("codex-refresh-lock:u-slowread");
+  });
+
+  test("a request that outlived its lock leaves another refresh's unsaved copy alone", async () => {
+    const { redis } = await import("@/lib/redis");
+    await createUser({ id: "u-keep" });
+    await setUserCredentials("u-keep", EXPIRED);
+    // A stale copy matching the store (an earlier cleanup failed).
+    await redis.set("codex-rotated:u-keep", JSON.stringify({ accessToken: "a1", refreshToken: "r1", expiresAt: EXPIRED.codexOAuthExpiresAt }));
+    const newer = JSON.stringify({ accessToken: "b2", refreshToken: "rb2", expiresAt: NOW + 10 * HOUR });
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+    const realGet = redis.get.bind(redis);
+    const get = vi.spyOn(redis, "get").mockImplementation(async (k: string) => {
+      const v = await realGet(k);
+      if (k === "codex-rotated:u-keep" && offset === 0) {
+        // Our read stalls past the lease; meanwhile another request takes the
+        // lock, rotates, fails to save, and keeps its new pair.
+        offset += 60_000;
+        await redis.set("codex-refresh-lock:u-keep", "someone-else");
+        await redis.set("codex-rotated:u-keep", newer);
+      }
+      return v;
+    });
+    try {
+      await getFreshCodexCredentials(EXPIRED, "u-keep");
+    } finally {
+      get.mockRestore();
+      now.mockRestore();
+    }
+    expect(await redis.get("codex-rotated:u-keep")).toMatchObject({ accessToken: "b2" });
+    await redis.del("codex-refresh-lock:u-keep", "codex-rotated:u-keep");
+  });
+
+  test("a kept pair isn't saved by a request that outlived its lock; the copy stays", async () => {
+    const { redis } = await import("@/lib/redis");
+    await createUser({ id: "u-keep2" });
+    await setUserCredentials("u-keep2", EXPIRED);
+    await redis.set("codex-rotated:u-keep2", JSON.stringify({ accessToken: "b2", refreshToken: "rb2", expiresAt: NOW + 10 * HOUR }));
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+    const realGet = redis.get.bind(redis);
+    const get = vi.spyOn(redis, "get").mockImplementation(async (k: string) => {
+      const v = await realGet(k);
+      if (k === "codex-rotated:u-keep2" && offset === 0) {
+        offset += 60_000;
+        await redis.set("codex-refresh-lock:u-keep2", "someone-else");
+      }
+      return v;
+    });
+    try {
+      expect((await getFreshCodexCredentials(EXPIRED, "u-keep2"))?.accessToken).toBe("b2");
+    } finally {
+      get.mockRestore();
+      now.mockRestore();
+    }
+    expect((await getUserCredentials("u-keep2")).codexOAuthAccessToken).toBe("a1");
+    expect(await redis.get("codex-rotated:u-keep2")).toMatchObject({ accessToken: "b2" });
+    await redis.del("codex-refresh-lock:u-keep2", "codex-rotated:u-keep2");
+  });
+
+  test("a refresh that lost its lock saves nothing, and keeps the pair for the next request", async () => {
+    const { redis } = await import("@/lib/redis");
+    await createUser({ id: "u-lost" });
+    await setUserCredentials("u-lost", EXPIRED);
+    const calls = vi.fn();
+    server.use(
+      http.post(TOKEN_URL, async () => {
+        calls();
+        // Meanwhile the lock expired and someone else took it.
+        await redis.set("codex-refresh-lock:u-lost", "someone-else");
+        return HttpResponse.json({ access_token: "a2", refresh_token: "r2", expires_in: 864000 });
+      }),
+    );
+    expect((await getFreshCodexCredentials(EXPIRED, "u-lost"))?.accessToken).toBe("a2");
+    expect((await getUserCredentials("u-lost")).codexOAuthAccessToken).toBe("a1");
+    await redis.del("codex-refresh-lock:u-lost");
+    // The next request saves the kept pair without spending the refresh token again.
+    expect((await getFreshCodexCredentials(EXPIRED, "u-lost"))?.accessToken).toBe("a2");
+    expect((await getUserCredentials("u-lost")).codexOAuthAccessToken).toBe("a2");
+    expect(calls).toHaveBeenCalledTimes(1);
   });
 });

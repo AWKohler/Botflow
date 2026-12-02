@@ -18,7 +18,6 @@ import { workspaceMembers } from '@/db/schema';
 import { SHARING_ENABLED } from '@/lib/feature-flags';
 import { getUserTier } from '@/lib/tier';
 import { getEmailForClerkUser } from '@/lib/email';
-import { getUserCredentials } from '@/lib/user-credentials';
 import { enforce, identifierFor } from '@/lib/rate-limit';
 import { findClerkUserByVerifiedEmail, inviteExpired, normalizeEmail, sendWorkspaceInviteEmail } from '@/lib/sharing';
 import { getWorkspaceAccess, liveWorkspaceMembers, markWorkspaceShared, workspaceProjectIds } from '@/lib/workspaces';
@@ -71,10 +70,6 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
       name: identity.get(access.workspace.ownerId)?.name ?? 'Owner',
       imageUrl: identity.get(access.workspace.ownerId)?.imageUrl,
     },
-    chatgptOffOnShare:
-      isOwner &&
-      access.workspace.sharedAt == null &&
-      Boolean((await getUserCredentials(userId)).codexOAuthAccessToken),
     members: live.map((m) => ({
       id: m.id,
       userId: m.userId,

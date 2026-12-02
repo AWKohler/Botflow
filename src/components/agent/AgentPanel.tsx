@@ -484,13 +484,18 @@ function AgentThreadPanel({
   const [claudeCodeUsage, setClaudeCodeUsage] = useState<{
     tokens: number;
     breakdown: { input: number; output: number; cacheCreate: number; cacheRead: number };
+    /** The window the agent itself reports (Codex does). */
+    contextWindow?: number;
   } | null>(null);
   const [isCompacting, setIsCompacting] = useState(false);
   // Context meter limit: personal-cred Anthropic turns (Claude OAuth/BYOK →
   // the claude-code backend) get the provider's 1M window, not the 200K
   // platform default — otherwise the meter reads "227k / 200k" on a turn
   // that's perfectly within budget. Display only; billing is server-side.
-  const maxTokens = effectiveContextTokens(model, derivedBackend.backend === 'claude-code');
+  const maxTokens =
+    derivedBackend.backend === 'codex' && claudeCodeUsage?.contextWindow && claudeCodeUsage.contextWindow > 0
+      ? claudeCodeUsage.contextWindow
+      : effectiveContextTokens(model, derivedBackend.backend === 'claude-code');
 
   // --- First message tracking ---
   const [hasAgentResponded, setHasAgentResponded] = useState(false);
@@ -596,7 +601,13 @@ function AgentThreadPanel({
 
       return {
         body: { ...(body ?? {}), messages: finalMessages, routingReason: routingReasonRef.current },
-        api: replay ? '/api/agent/replay' : backend === 'claude-code' ? '/api/agent/claude-code' : '/api/agent/opencode',
+        api: replay
+          ? '/api/agent/replay'
+          : backend === 'claude-code'
+            ? '/api/agent/claude-code'
+            : backend === 'codex'
+              ? '/api/agent/codex'
+              : '/api/agent/opencode',
       };
     },
   }));
@@ -613,11 +624,13 @@ function AgentThreadPanel({
         const data = p.data as {
           tokens?: number;
           breakdown?: { input: number; output: number; cacheCreate: number; cacheRead: number };
+          contextWindow?: number;
         } | undefined;
         if (data && typeof data.tokens === 'number') {
           setClaudeCodeUsage({
             tokens: data.tokens,
             breakdown: data.breakdown ?? { input: 0, output: 0, cacheCreate: 0, cacheRead: 0 },
+            ...(typeof data.contextWindow === 'number' ? { contextWindow: data.contextWindow } : {}),
           });
           // Receiving fresh usage means compaction (if any) is done.
           setIsCompacting(false);
@@ -1670,7 +1683,7 @@ function AgentThreadPanel({
   // For Claude Code projects we have authoritative usage from the SDK; use it
   // when present so the bar reflects the real (post-compaction) context size.
   // Falls back to our char/4 estimate before the first turn completes.
-  const displayedTokens = (agentBackend === 'claude-code' || agentBackend === 'opencode') && claudeCodeUsage
+  const displayedTokens = (agentBackend === 'claude-code' || agentBackend === 'opencode' || agentBackend === 'codex') && claudeCodeUsage
     ? claudeCodeUsage.tokens
     : tokenEstimate;
 
@@ -2163,7 +2176,7 @@ function AgentThreadPanel({
                     // SIGTERM handlers stop their subprocesses cleanly:
                     // Claude Code interrupts claude, OpenCode aborts the
                     // session and nukes its server process group).
-                    if (agentBackendRef.current === 'claude-code' || agentBackendRef.current === 'opencode') {
+                    if (agentBackendRef.current === 'claude-code' || agentBackendRef.current === 'opencode' || agentBackendRef.current === 'codex') {
                       fetch('/api/agent/claude-code/stop', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },

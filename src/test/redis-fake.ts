@@ -8,7 +8,9 @@
  * vi.useFakeTimers() + vi.advanceTimersByTime() expires keys.
  *
  * eval/evalsha are deliberately unsupported: @upstash/ratelimit relies on
- * them, so the limiter takes its documented fail-open path under test.
+ * them, so the limiter takes its documented fail-open path under test. The
+ * one exception is the Codex refresh lock's compare-and-delete script
+ * (marked `-- botflow:compare-and-delete`).
  */
 
 type Entry = { value: string | string[]; expiresAt: number | null };
@@ -214,7 +216,13 @@ export class FakeRedis {
     return this.list(key).length;
   }
 
-  async eval(): Promise<never> {
+  async eval(script: string, keys: string[] = [], args: unknown[] = []): Promise<number> {
+    if (script.startsWith('-- botflow:compare-and-delete')) {
+      const e = this.live(keys[0]);
+      if (!e || e.value !== serialize(args[0])) return 0;
+      this.store.delete(keys[0]);
+      return 1;
+    }
     throw new Error('FakeRedis: eval is not supported (rate limiter fails open under test)');
   }
 

@@ -1,13 +1,14 @@
 /**
  * Agent backend types + credential-flag mapping.
  *
- * Only the two in-sandbox agents exist: Claude Code (Anthropic models with a
- * personal Anthropic credential) and OpenCode (everything else). The routing
- * decision itself lives in deriveAgentBackend() (./derive-backend.ts).
+ * Three in-sandbox agents: Claude Code (Anthropic models with a personal
+ * Anthropic credential), Codex (OpenAI models on the user's ChatGPT plan) and
+ * OpenCode (everything else). The routing decision itself lives in
+ * deriveAgentBackend() (./derive-backend.ts).
  */
 import { type OpenCodeCredFlags } from "@/lib/agent/opencode/models";
 
-export type AgentBackend = "claude-code" | "opencode";
+export type AgentBackend = "claude-code" | "opencode" | "codex";
 
 export interface BackendCreds extends OpenCodeCredFlags {
   /** Whether the user has a working Claude OAuth access token. */

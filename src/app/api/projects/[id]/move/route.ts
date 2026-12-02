@@ -56,7 +56,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
       console.error('[workspaces] could not secure project before moving it into a shared workspace:', err);
       if (err instanceof SandboxCredentialWriteInProgress) {
         return NextResponse.json(
-          { error: 'An agent using your ChatGPT plan is starting in this project. Try again in a few minutes.' },
+          { error: 'An agent is still being set up in this project. Try again in a few minutes.' },
           { status: 409 },
         );
       }

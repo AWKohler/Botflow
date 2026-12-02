@@ -56,10 +56,6 @@ interface SharingState {
   editorsManageBackend: boolean;
   shareOwnerCredits: boolean;
   shareOwnerOauth: boolean;
-  /** Owner only: inviting someone will turn off the owner's ChatGPT plan
-   *  for this project for good (it has never been shared and the owner has
-   *  ChatGPT connected). */
-  chatgptOffOnShare?: boolean;
   /** The workspace the project lives in (not Default): everyone in it has
    *  access, and its permissions apply instead of the switches below. */
   workspace?: { id: string; name: string; memberCount: number } | null;
@@ -492,12 +488,6 @@ function SharePopover({
               </Button>
             </div>
           )
-        )}
-        {isOwner && state?.chatgptOffOnShare && (
-          <p className="-mt-2 mb-4 text-[12px] leading-snug text-muted">
-            Sharing turns off your ChatGPT plan for this project, for good: personal sign-ins can&apos;t live in a sandbox
-            other people can use. Its GPT models will run on your OpenAI key or plan credits instead.
-          </p>
         )}
 
         <div className="space-y-1 mb-4">

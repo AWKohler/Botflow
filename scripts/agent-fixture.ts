@@ -31,7 +31,13 @@ function scrub(input: string, output: string, root: string) {
     if (!line.trim()) continue;
     let text = line;
     for (const r of roots) text = text.split(r).join(r.startsWith("/") ? "/vercel/sandbox" : "vercel/sandbox");
-    const event = JSON.parse(text) as { type: string; message?: Record<string, unknown> };
+    const event = JSON.parse(text) as { type: string; message?: Record<string, unknown>; method?: string; params?: Record<string, unknown> };
+    // Codex: thread/started names the recording machine's environment and
+    // installation; the translator needs nothing from it.
+    if (event.type === "codex_event" && event.method === "thread/started") {
+      const thread = (event.params?.thread ?? {}) as Record<string, unknown>;
+      event.params = { thread: { id: thread.id } };
+    }
     const message = event.message;
     if (event.type === "sdk_message" && message) {
       // The init message lists the recording machine's tools, plugins,
@@ -55,7 +61,7 @@ function scrub(input: string, output: string, root: string) {
 }
 
 async function show(file: string, backend: string) {
-  if (backend !== "claude-code" && backend !== "opencode") throw new Error("backend must be claude-code or opencode");
+  if (backend !== "claude-code" && backend !== "opencode" && backend !== "codex") throw new Error("backend must be claude-code, opencode or codex");
   const { chunks, message } = await replayEvents(readFileSync(file, "utf8"), backend, "fixture");
   const counts: Record<string, number> = {};
   for (const chunk of chunks) counts[chunk.type] = (counts[chunk.type] ?? 0) + 1;

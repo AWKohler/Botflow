@@ -54,6 +54,7 @@ import {
   dialectErrorResponse,
 } from "@/lib/agent/llm-proxy/billing";
 import { getFreshAnthropicAccessToken } from "@/lib/anthropic-oauth";
+import { chatgptAccountId, getFreshCodexCredentials } from "@/lib/codex-oauth";
 import { getUserCredentials } from "@/lib/user-credentials";
 import { getUserTier } from "@/lib/tier";
 import { enforce, identifierFor } from "@/lib/rate-limit";
@@ -83,6 +84,7 @@ const STRIP_REQUEST_HEADERS = new Set([
 /** Response headers dropped so streaming re-encoding stays consistent
  *  (undici already decompressed the body; the header would lie). */
 const STRIP_RESPONSE_HEADERS = new Set([
+  "set-cookie",
   "content-encoding",
   "content-length",
   "transfer-encoding",
@@ -146,9 +148,12 @@ async function proxy(
 
   if (hasBody) {
     const raw = await req.text();
+    // Codex only ever uses the turn's model (compaction included), so its
+    // allowlist is enforced too: a copied token can't pick other models.
+    const enforceAllowlist = isPlatform || provider === "codex";
     const rewritten = rewriteRequestBody(raw, {
       dialect,
-      enforceModelAllowlist: isPlatform ? binding.modelAllowlist : null,
+      enforceModelAllowlist: enforceAllowlist ? binding.modelAllowlist : null,
       capOutputTokens: isPlatform ? PLATFORM_MAX_OUTPUT_TOKENS : null,
       anthropicMessagesCall: provider === "anthropic" && subpath === "v1/messages",
     });
@@ -167,7 +172,7 @@ async function proxy(
           provider, 403, `Model ${urlModel} is not permitted for this turn`, "invalid_request_error",
         );
       }
-    } else if (!isPlatform && observedModel && !binding.modelAllowlist.includes(observedModel)) {
+    } else if (!enforceAllowlist && observedModel && !binding.modelAllowlist.includes(observedModel)) {
       // Advisory only on personal creds — CC runs background models there.
       console.log(JSON.stringify({
         tag: "llm-proxy", event: "model_off_allowlist_advisory",
@@ -199,8 +204,29 @@ async function proxy(
   });
   if (outboundBody !== null) headers.set("content-type", "application/json");
 
-  if (binding.credMode === "oauth") {
-    // anthropic-only (the mint path guarantees it); refresh server-side so a
+  if (binding.credMode === "oauth" && provider === "codex") {
+    // The user's ChatGPT plan, refreshed server-side (a long turn survives an
+    // expiry without the sandbox noticing). The ChatGPT backend also needs
+    // the account the plan belongs to.
+    const creds = await getUserCredentials(binding.userId);
+    const fresh = await getFreshCodexCredentials(
+      {
+        codexOAuthAccessToken: creds.codexOAuthAccessToken,
+        codexOAuthRefreshToken: creds.codexOAuthRefreshToken,
+        codexOAuthExpiresAt: creds.codexOAuthExpiresAt,
+      },
+      binding.userId,
+    );
+    if (!fresh) {
+      await settle(null, observedModel);
+      return dialectErrorResponse(provider, 401, "Your ChatGPT sign-in has expired. Reconnect ChatGPT in Settings.", "invalid_api_key");
+    }
+    headers.set("authorization", `Bearer ${fresh.accessToken}`);
+    // The account the token we send belongs to (a stored id could be stale).
+    const accountId = chatgptAccountId(fresh.accessToken) ?? creds.codexOAuthAccountId;
+    if (accountId) headers.set("chatgpt-account-id", accountId);
+  } else if (binding.credMode === "oauth") {
+    // anthropic (the mint path guarantees it); refresh server-side so a
     // long turn survives an OAuth expiry without the sandbox noticing.
     const creds = await getUserCredentials(binding.userId);
     const token = await getFreshAnthropicAccessToken(
@@ -218,14 +244,14 @@ async function proxy(
     headers.set("authorization", `Bearer ${token}`);
   } else if (binding.credMode === "byok") {
     const creds = await getUserCredentials(binding.userId);
-    const key = creds[spec.byokCredField];
+    const key = spec.byokCredField ? creds[spec.byokCredField] : null;
     if (!key) {
       await settle(null, observedModel);
       return dialectErrorResponse(provider, 401, "API key unavailable for this turn", "invalid_api_key");
     }
     setUpstreamAuth(headers, spec.authStyle, key);
   } else {
-    const key = process.env[spec.platformKeyEnv];
+    const key = spec.platformKeyEnv ? process.env[spec.platformKeyEnv] : undefined;
     if (!key) {
       await settle(null, observedModel);
       return dialectErrorResponse(provider, 401, "Platform credentials unavailable", "invalid_api_key");

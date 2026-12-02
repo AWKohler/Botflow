@@ -170,10 +170,10 @@ export async function ensureOpenCodeInstalled(
 }
 
 export interface OpenCodeAuthInput {
-  /** Codex (ChatGPT-plan) OAuth tokens — THE one documented exception where
-   *  a real credential enters the sandbox: opencode 1.17.13's codex plugin
-   *  hardcodes its endpoint and self-refreshes, so it can't ride the proxy.
-   *  Pre-sharing-GA blocker; see docs/features/llm-proxy.md. */
+  /** Codex (ChatGPT-plan) OAuth tokens. No longer written: ChatGPT plans
+   *  run on the Codex agent through the LLM proxy. Always null now; kept
+   *  (with the shared-project fence) until the credential claim machinery
+   *  in src/lib/sandbox-credentials.ts is retired. */
   codex?: {
     accessToken: string;
     refreshToken?: string | null;
@@ -424,6 +424,36 @@ export async function readOpenCodeAuth(
   } catch {
     return null;
   }
+}
+
+/**
+ * Remove an OpenCode `openai` sign-in (real ChatGPT tokens, written before
+ * ChatGPT plans moved to the Codex agent) from the sandbox's auth file.
+ * Leaves every other entry alone. Resolves only when the result is certain
+ * ("removed", or "absent": no file, or no such entry); throws otherwise, so
+ * the caller tries again on a later turn.
+ */
+export async function removeLegacyOpenCodeCodexAuth(projectId: string): Promise<"removed" | "absent"> {
+  const sandbox = await getOrCreatePersistentSandbox(projectId);
+  const script = [
+    "const fs = require('fs');",
+    "const f = process.argv[1];",
+    "let text;",
+    "try { text = fs.readFileSync(f, 'utf8'); } catch (e) { if (e && e.code === 'ENOENT') { console.log('ABSENT'); process.exit(0); } throw e; }",
+    // Empty, or not holding a sign-in at all (even if it is corrupt): nothing to remove.
+    "if (!text.trim() || !text.includes('oauth')) { console.log('ABSENT'); process.exit(0); }",
+    "const a = JSON.parse(text);",
+    "if (!a || !a.openai || a.openai.type !== 'oauth') { console.log('ABSENT'); process.exit(0); }",
+    "delete a.openai;",
+    "fs.writeFileSync(f + '.tmp', JSON.stringify(a), { mode: 0o600 });",
+    "fs.renameSync(f + '.tmp', f);",
+    "console.log('REMOVED');",
+  ].join(" ");
+  const cmd = await sandbox.runCommand({ cmd: "sh", args: ["-c", `node -e "$0" ${SH_AUTH}`, script] });
+  const out = (await cmd.stdout()).trim();
+  if (cmd.exitCode === 0 && out.endsWith("REMOVED")) return "removed";
+  if (cmd.exitCode === 0 && out.endsWith("ABSENT")) return "absent";
+  throw new Error(`Could not clean the OpenCode auth file (exit ${cmd.exitCode}): ${(await cmd.stderr()).slice(-300)}`);
 }
 
 /**

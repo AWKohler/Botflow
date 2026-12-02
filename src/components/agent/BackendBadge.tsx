@@ -4,7 +4,8 @@
  * Agent backend UI elements.
  *
  *  - <BackendGlyphInfo> — the backend glyph fused into the composer's model
- *      selector, with a hover tooltip naming the agent (Claude Code / OpenCode).
+ *      selector, with a hover tooltip naming the agent (Claude Code / Codex /
+ *      OpenCode).
  *  - <BackendChip> — inline info chip rendered below the header. Always
  *      informational (no toggle). Clicking opens a popover explaining WHY
  *      the user is on the current agent for the current model. Hidden when
@@ -37,6 +38,19 @@ function AnthropicGlyph({ size = 14, className }: GlyphProps) {
   );
 }
 
+function OpenAIGlyph({ size = 14, className }: GlyphProps) {
+  return (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src="/model-icons/openai.png"
+      alt=""
+      width={size}
+      height={size}
+      className={cn("shrink-0 rounded-sm", className)}
+    />
+  );
+}
+
 /** Inline terminal-prompt mark for OpenCode — self-contained SVG (no asset),
  *  drawn in currentColor so it inherits the pill's text color. */
 function OpenCodeGlyph({ size = 14, className }: GlyphProps) {
@@ -59,11 +73,13 @@ function OpenCodeGlyph({ size = 14, className }: GlyphProps) {
 
 export function BackendGlyph({ backend, size = 14, className }: { backend: AgentBackend; size?: number; className?: string }) {
   if (backend === "claude-code") return <AnthropicGlyph size={size} className={className} />;
+  if (backend === "codex") return <OpenAIGlyph size={size} className={className} />;
   return <OpenCodeGlyph size={size} className={className} />;
 }
 
 function backendLabel(backend: AgentBackend): string {
   if (backend === "claude-code") return "Claude Code";
+  if (backend === "codex") return "Codex";
   return "OpenCode";
 }
 
@@ -77,6 +93,8 @@ function backendLabel(backend: AgentBackend): string {
 const BACKEND_DETAIL: Record<AgentBackend, string> = {
   "claude-code":
     "Anthropic's agentic coding harness, running the model directly inside your project sandbox.",
+  codex:
+    "OpenAI's own Codex agent, running the model directly inside your project sandbox on your ChatGPT plan.",
   opencode:
     "The open-source OpenCode agent, running the model directly inside your project sandbox with your own credentials.",
 };

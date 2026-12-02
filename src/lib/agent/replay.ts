@@ -15,9 +15,10 @@ import { createUIMessageStream, readUIMessageStream, type UIMessage, type UIMess
 import type { AgentBackend } from "./backend-resolution";
 import { createTranslator, type BridgeEvent } from "./claude-code/translator";
 import { createOpenCodeTranslator, type OpenCodeBridgeEvent } from "./opencode/translator";
+import { createCodexTranslator, type CodexBridgeEvent } from "./codex/translator";
 import type { TranslatorEndOptions } from "./translator-core";
 
-type AnyBridgeEvent = BridgeEvent | OpenCodeBridgeEvent;
+type AnyBridgeEvent = BridgeEvent | OpenCodeBridgeEvent | CodexBridgeEvent;
 
 export interface Translator {
   push: (event: AnyBridgeEvent) => void;
@@ -30,6 +31,7 @@ export function translatorFor(
   writer: UIMessageStreamWriter,
   messageId: string,
 ): Translator {
+  if (backend === "codex") return createCodexTranslator(writer, { messageId }) as Translator;
   return (backend === "opencode"
     ? createOpenCodeTranslator(writer, { messageId })
     : createTranslator(writer, { messageId })) as Translator;

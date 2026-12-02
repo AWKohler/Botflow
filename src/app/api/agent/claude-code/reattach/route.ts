@@ -30,6 +30,7 @@ import {
 import { requireProjectAccess } from "@/lib/project-access";
 import { getOrCreatePersistentSandbox } from "@/lib/vercel-sandbox";
 import { createTranslator, type BridgeEvent } from "@/lib/agent/claude-code/translator";
+import { createCodexTranslator, type CodexBridgeEvent } from "@/lib/agent/codex/translator";
 import { assistantMessageIdForTurn } from "@/lib/agent/turn-persistence";
 import { getThread } from "@/lib/agent/threads";
 import {
@@ -108,12 +109,15 @@ export async function GET(req: NextRequest) {
       // Same push/end surface on both translators; the event unions differ,
       // so each cast matches the backend that wrote the file.
       const isOpenCode = record.backend === "opencode";
+      const isCodex = record.backend === "codex";
       // Same message id as the original POST stream and the server-side
       // persistence, so the replay rebuilds the SAME assistant message.
       const messageId = assistantMessageIdForTurn(turnId);
-      const translator = isOpenCode
-        ? createOpenCodeTranslator(writer, { messageId })
-        : createTranslator(writer, { messageId });
+      const translator = isCodex
+        ? createCodexTranslator(writer, { messageId })
+        : isOpenCode
+          ? createOpenCodeTranslator(writer, { messageId })
+          : createTranslator(writer, { messageId });
       let buffer = "";
       let sawEndTurn = false;
       // The tail ran to its end, which only happens once the bridge has
@@ -128,15 +132,15 @@ export async function GET(req: NextRequest) {
           buffer = lines.pop() ?? "";
           for (const line of lines) {
             if (!line) continue;
-            let event: BridgeEvent | OpenCodeBridgeEvent;
+            let event: BridgeEvent | OpenCodeBridgeEvent | CodexBridgeEvent;
             try {
-              event = JSON.parse(line) as BridgeEvent | OpenCodeBridgeEvent;
+              event = JSON.parse(line) as BridgeEvent | OpenCodeBridgeEvent | CodexBridgeEvent;
             } catch {
               // A torn final line (bridge killed mid-append) is expected on
               // crashed turns — skip silently rather than alarming the UI.
               continue;
             }
-            (translator.push as (e: BridgeEvent | OpenCodeBridgeEvent) => void)(event);
+            (translator.push as (e: BridgeEvent | OpenCodeBridgeEvent | CodexBridgeEvent) => void)(event);
             if (event.type === "end_turn") {
               sawEndTurn = true;
               break;

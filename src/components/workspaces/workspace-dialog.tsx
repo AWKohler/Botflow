@@ -38,7 +38,6 @@ interface WorkspaceDetail {
     projectCount: number;
   };
   owner: { userId: string; name: string; imageUrl?: string };
-  chatgptOffOnShare: boolean;
   members: Member[];
 }
 
@@ -281,13 +280,6 @@ export function WorkspaceDialog({
                   </Button>
                 </div>
               ))}
-            {isOwner && detail?.chatgptOffOnShare && (
-              <p className="-mt-1 mb-3 text-[12px] leading-snug text-muted">
-                Sharing turns off your ChatGPT plan for every project in this workspace, for good: personal sign-ins
-                can&apos;t live in a sandbox other people can use. Their GPT models will run on your OpenAI key or plan credits instead,
-                and an agent of yours running in a project stops the first time a member opens it.
-              </p>
-            )}
 
             <div className="space-y-1">
               {!detail && failed && (

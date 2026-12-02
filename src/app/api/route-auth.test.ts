@@ -91,6 +91,7 @@ const POLICY: Record<string, Gate> = {
   'POST agent/claude-code/stop': 'session',
   'GET agent/claude-code/turn-status': 'session',
   'POST agent/opencode': 'session',
+  'POST agent/codex': 'session',
   'POST agent/replay': 'session',
   'POST chat-images/delete': 'session',
   'POST chat-images/upload': 'session',

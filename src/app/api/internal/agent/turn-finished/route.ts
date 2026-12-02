@@ -2,7 +2,7 @@
  * POST /api/internal/agent/turn-finished
  *   Authorization: Bearer <turn tool token>
  *
- * Called by an in-sandbox bridge (Claude Code or OpenCode) when its turn ends
+ * Called by an in-sandbox bridge (Claude Code, Codex or OpenCode) when its turn ends
  * — normally, with an error, or on SIGTERM. Saves the turn's assistant reply
  * and the agent's session pointer server-side (threads nobody is watching
  * still keep their history and resume correctly), records the outcome on the
@@ -23,8 +23,11 @@ import { getThread, noteTurnEnded } from "@/lib/agent/threads";
 import { drainThreadQueue, enqueueMessage } from "@/lib/agent/thread-queue";
 import { setClaudeCodeSessionId } from "@/lib/agent/claude-code/session-store";
 import { setOpenCodeSessionId } from "@/lib/agent/opencode/session-store";
+import { setCodexSessionId } from "@/lib/agent/codex/session-store";
 import { enforce, identifierFor } from "@/lib/rate-limit";
 import { notifyTurnEnded } from "@/lib/native/agent-push";
+import { revokeToolToken } from "@/lib/agent/claude-code/tool-token";
+import { revokeLlmProxyToken } from "@/lib/agent/llm-proxy/token";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -49,6 +52,16 @@ export async function POST(req: Request) {
   }
   const blocked = await enforce(identifierFor(binding.userId, req), "toolCallback");
   if (blocked) return blocked;
+
+  // The bridge sends this once, after its agent has exited: the turn's
+  // credentials are done. Revoke them first, so a timeout in the work below
+  // (the queue drain can start a whole turn) can't leave them alive and a
+  // copy taken from a shared sandbox stops working with the turn.
+  const finishing = await getTurnRecord(projectId, threadId).catch(() => null);
+  if (finishing?.turnId === turnId && finishing.llmProxyToken) {
+    await revokeLlmProxyToken(finishing.llmProxyToken).catch(() => {});
+  }
+  await revokeToolToken(match[1]).catch(() => {});
 
   const thread = await getThread(projectId, threadId);
   if (!thread) {
@@ -105,7 +118,8 @@ export async function POST(req: Request) {
     // The resume pointer — the live route also saves it, but a turn started
     // by the queue drain (or whose route died early) has no live route.
     if (sessionId) {
-      const save = backend === "opencode" ? setOpenCodeSessionId : setClaudeCodeSessionId;
+      const save =
+        backend === "opencode" ? setOpenCodeSessionId : backend === "codex" ? setCodexSessionId : setClaudeCodeSessionId;
       await save(threadId, sessionId).catch(() => {});
     }
     // Tell the iOS app of the person who started the turn (no-op without it).

@@ -49,7 +49,7 @@ describe("provider registry", () => {
   test("isLlmProxyProvider accepts registry keys and rejects junk", () => {
     assert.equal(isLlmProxyProvider("anthropic"), true);
     assert.equal(isLlmProxyProvider("google"), true);
-    assert.equal(isLlmProxyProvider("codex"), false); // documented exception — no entry
+    assert.equal(isLlmProxyProvider("codex"), true); // ChatGPT plan, for the Codex CLI
     assert.equal(isLlmProxyProvider("__proto__"), false);
   });
 
@@ -85,5 +85,25 @@ describe("provider registry", () => {
   test("openai dialect switches on path", () => {
     assert.equal(LLM_PROXY_PROVIDERS.openai.dialectForPath("v1/responses"), "openai-responses");
     assert.equal(LLM_PROXY_PROVIDERS.openai.dialectForPath("v1/chat/completions"), "openai-chat");
+  });
+});
+
+describe("lifetime cap", () => {
+  test("a token kept alive by use still dies 6 hours after it was minted", async () => {
+    const { mintLlmProxyToken, resolveLlmProxyToken, touchLlmProxyToken } = await import("./token");
+    const token = await mintLlmProxyToken({
+      userId: "u", projectId: "p", turnId: "t", provider: "codex", credMode: "oauth", modelId: "gpt-6-luna", modelAllowlist: ["gpt-6-luna"],
+    });
+    assert.ok(await resolveLlmProxyToken(token));
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() + 6 * 60 * 60 * 1000 + 1000;
+      await touchLlmProxyToken(token);
+      assert.equal(await resolveLlmProxyToken(token), null);
+    } finally {
+      Date.now = realNow;
+    }
+    // And it was revoked, not just refused.
+    assert.equal(await resolveLlmProxyToken(token), null);
   });
 });

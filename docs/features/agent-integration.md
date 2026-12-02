@@ -1,13 +1,13 @@
 # How agents are integrated
 
-Botflow runs third-party coding agents (Claude Code, OpenCode) inside each
+Botflow runs third-party coding agents (Claude Code, Codex, OpenCode) inside each
 project's sandbox and presents them as one first-party experience. This page
 records the decisions that hold that together and the traps behind them. The
 code says what each piece does; this says why it is shaped the way it is.
 
 Background reading: [multi-agent threads](./multi-agent-threads.md) for
 threads, the queue and detached turns; [OpenCode agent](./opencode-agent.md)
-for that agent's protocol notes.
+and [Codex agent](./codex-agent.md) for those agents' protocol notes.
 
 ## One vocabulary between an agent and the screen
 

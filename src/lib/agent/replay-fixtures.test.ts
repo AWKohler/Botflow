@@ -235,3 +235,47 @@ describe("nothing is left open when a turn ends", () => {
     expect(items(over)[0].status).toBe("interrupted");
   });
 });
+
+/*
+ * Codex (codex-cli 0.172.0 `app-server`, recorded through a stand-in for the
+ * LLM proxy): tools, steering and Stop.
+ */
+describe("recorded Codex turn (Botflow tool, search, patch)", () => {
+  test("each step is a work item, the patch carries Codex's diff, and the turn is summarized", async () => {
+    const { chunks, message } = await replayEvents(fixture("codex-tool-patch-run"), "codex", "t3");
+    expect(count(chunks, "start")).toBe(1);
+    expect(count(chunks, "finish")).toBe(1);
+    expect(count(chunks, "text-delta")).toBeGreaterThan(1);
+    expect(openTools(message)).toEqual([]);
+    const work = items(message);
+    expect(work.map((i) => i.kind)).toEqual(["host_tool", "command", "file_change"]);
+    expect(work[0]).toMatchObject({ tool: "isDevServerRunning", status: "done" });
+    expect(work[1].command).toMatchObject({ command: "rg -n -i world readme.md", exitCode: 0 });
+    expect(work[2].files?.[0]).toMatchObject({ path: "readme.md", operation: "edit", additions: 1, deletions: 1 });
+    expect(work[2].files?.[0].diff).toContain("+Botflow");
+    expect(part<TurnPartData>(message, TURN_PART)).toMatchObject({ checkpoint: true, files: [{ path: "readme.md" }] });
+  });
+});
+
+describe("recorded Codex turn (resumed, steered)", () => {
+  test("the steer sits where Codex took it, between the two commands", async () => {
+    const { message } = await replayEvents(fixture("codex-resume-steer"), "codex", "t2");
+    const order = (message?.parts ?? [])
+      .filter((p) => p.type === STEER_PART || p.type === WORK_PART)
+      .map((p) => (p.type === STEER_PART ? "steer" : (p as { data: { item: WorkItem } }).data.item.command?.command));
+    const steerAt = order.indexOf("steer");
+    expect(steerAt).toBeGreaterThan(0);
+    expect(order.slice(steerAt + 1)).toContain("echo three");
+    expect(openTools(message)).toEqual([]);
+  });
+});
+
+describe("recorded Codex turn (stopped mid-command)", () => {
+  test("the running command is interrupted and the turn has no end-of-turn marker", async () => {
+    const { chunks, message } = await replayEvents(fixture("codex-stopped"), "codex", "t4");
+    const work = items(message);
+    expect(work.at(-1)).toMatchObject({ kind: "command", status: "interrupted" });
+    expect(chunks.some((c) => c.type === "tool-input-available" && (c as { toolName?: string }).toolName === "endTurn")).toBe(false);
+    expect(part<AgentFailure>(message, FAILURE_PART)).toBeUndefined();
+  });
+});
