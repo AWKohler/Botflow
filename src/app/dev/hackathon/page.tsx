@@ -57,6 +57,9 @@ export default function HackathonDevIndexPage() {
           <Link className={link} href="/dev/hackathon/picker">
             Model picker
           </Link>
+          <Link className={link} href="/dev/hackathon/landing?status=live">
+            Landing-page notice
+          </Link>
         </p>
         {(['home', 'editor'] as const).map((view) => (
           <p key={view} className="flex flex-wrap gap-x-4 gap-y-1">

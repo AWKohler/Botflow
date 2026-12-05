@@ -4,7 +4,7 @@ import { HackathonHarness, type HarnessView } from '../harness';
 
 export const dynamic = 'force-dynamic';
 
-const VIEWS: HarnessView[] = ['list', 'admin', 'stage', 'home', 'join', 'editor', 'picker'];
+const VIEWS: HarnessView[] = ['list', 'admin', 'stage', 'home', 'join', 'editor', 'picker', 'landing'];
 
 /**
  * Dev-only harness for one hackathon screen with sample data:

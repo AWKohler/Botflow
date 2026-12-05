@@ -16,8 +16,9 @@ import { chooseProviderForNewProject } from '@/lib/sandbox-provider';
 import { canUseSwift } from '@/lib/swift-access';
 import { randomUUID } from 'node:crypto';
 import { provisionConvexWithOAuth, resolveConvexTeamSlug } from '@/lib/convex-user-provision';
-import { liveHackathonFor, tagProjectIfInHackathon } from '@/lib/hackathon/store';
-import { hackathonConvexConnection } from '@/lib/hackathon/convex';
+import { tagProjectIfInHackathon } from '@/lib/hackathon/store';
+import { hackathonCreation } from '@/lib/hackathon/creation';
+import { createThread } from '@/lib/agent/threads';
 
 /**
  * Provision a Convex project in the user's own account via their OAuth token.
@@ -56,8 +57,11 @@ export async function GET(request: Request) {
     return redirectToSignIn({ returnBackUrl: request.url });
   }
 
+  // Started for a hackathon (its page sends ?hackathon=<id>): the project is
+  // the hackathon's, its rules apply, and errors go back to its page.
+  const hackathonParam = url.searchParams.get('hackathon');
   const errorRedirect = (code: string) => {
-    const errUrl = new URL('/', request.url);
+    const errUrl = new URL(hackathonParam ? '/hackathon' : '/', request.url);
     errUrl.searchParams.set('error', code);
     return NextResponse.redirect(errUrl);
   };
@@ -95,10 +99,23 @@ export async function GET(request: Request) {
     }
   }
 
+  const hackathonRules = hackathonParam
+    ? await hackathonCreation({
+        userId,
+        hackathonId: hackathonParam,
+        platform,
+        backendParam: backendTypeParam,
+        hackathonModel: url.searchParams.get('hackathonModel'),
+        inWorkspace: Boolean(requestedWorkspace),
+      })
+    : null;
+  if (hackathonRules && !hackathonRules.ok) return errorRedirect(hackathonRules.code);
+  const hackathon = hackathonRules?.ok ? hackathonRules : null;
+
   // This is the landing page's primary creation path. Enforce the same Swift
   // entitlement as the JSON projects API so direct URLs cannot create an
-  // unusable Swift project.
-  if (platform === 'swift' && !(await canUseSwift(ownerId))) {
+  // unusable Swift project. (A hackathon that allows Swift provides it.)
+  if (platform === 'swift' && !hackathon && !(await canUseSwift(ownerId))) {
     return errorRedirect(planError('swift_requires_pro'));
   }
 
@@ -132,40 +149,32 @@ export async function GET(request: Request) {
     //     exists (so a disconnected user — token cleared, preference left 'user'
     //     — falls back to platform instead of being stuck on convex_not_connected)
     //   • else                → platform
-    if (backendTypeParam === 'muhkoo' && platform === 'sandboxed-web') {
+    // A hackathon's "every project gets a backend" turns a request for none
+    // into no request; its own database or "no backends" settle it outright.
+    const backendRequest =
+      hackathon?.backendRequired && backendTypeParam === 'none' ? null : backendTypeParam;
+    if (hackathon && hackathon.backend !== 'own') {
+      backendType = hackathon.backend === 'hackathon' ? 'user' : 'none';
+    } else if (backendRequest === 'muhkoo' && platform === 'sandboxed-web') {
       // MuhKoo is platform-owned and web-only; honored only for sandboxed-web.
       backendType = 'muhkoo';
-    } else if (backendTypeParam === 'user') {
+    } else if (backendRequest === 'user') {
       // Your own Convex account can't back a project someone else owns.
       if (target.onBehalfOfOwner) return errorRedirect('workspace_byoc_owner_only');
       backendType = 'user';
-    } else if (backendTypeParam === 'none') {
+    } else if (backendRequest === 'none') {
       backendType = supportsNoBackend ? 'none' : 'platform';
-    } else if (creds.convexBackendPreference === 'none' && supportsNoBackend) {
+    } else if (creds.convexBackendPreference === 'none' && supportsNoBackend && !hackathon?.backendRequired) {
       backendType = 'none';
     } else if (creds.convexBackendPreference === 'user' && !!creds.convexOAuthAccessToken && !target.onBehalfOfOwner) {
       backendType = 'user';
     } else {
       backendType = 'platform';
     }
-    // A contestant creating a project while a hackathon's clock runs: the
-    // project belongs to the hackathon. When the hackathon brings its own
-    // Convex sign-in, the database is created there, so the contestant
-    // needn't connect Convex or have a plan that includes one. Asking for no
-    // backend, or having a Convex account of one's own connected and chosen,
-    // still wins. (The landing page sends backendType=hackathon for this: not
-    // a choice of the user's, so it falls through the precedence above.)
-    const hackathon = target.onBehalfOfOwner ? null : await liveHackathonFor(userId).catch(() => null);
-    const hackathonConvex = hackathon ? await hackathonConvexConnection(hackathon).catch(() => null) : null;
-    // (A saved "no backend" preference doesn't count as asking: on most plans
-    // it is only what was left when managed Convex wasn't available.)
-    const viaHackathonConvex =
-      Boolean(hackathonConvex) &&
-      backendTypeParam !== 'none' &&
-      (backendType === 'platform' ||
-        backendType === 'none' ||
-        (backendType === 'user' && !creds.convexOAuthAccessToken));
-    if (viaHackathonConvex) backendType = 'user';
+    // The database goes on the hackathon's Convex account (hackathonCreation
+    // checked that one is connected).
+    const hackathonConvex = hackathon?.backend === 'hackathon' ? hackathon.convex : null;
+    const viaHackathonConvex = Boolean(hackathonConvex);
     console.log(
       `[start] project creation: platform=${platform} backendTypeParam=${backendTypeParam} ` +
       `pref=${creds.convexBackendPreference ?? 'null'} → backendType=${backendType}`,
@@ -173,17 +182,13 @@ export async function GET(request: Request) {
 
     // MuhKoo is in private beta — non-beta users cannot create MuhKoo projects.
     if (backendType === 'muhkoo' && !(await isBetaUser(ownerId))) {
-      const errUrl = new URL('/', request.url);
-      errUrl.searchParams.set('error', 'muhkoo_beta');
-      return NextResponse.redirect(errUrl);
+      return errorRedirect('muhkoo_beta');
     }
 
     // BYOC hard gate: if user selected BYOC, they MUST have a valid OAuth token.
     // Never fall through to platform provisioning — that would consume platform resources.
     if (backendType === 'user' && !viaHackathonConvex && !creds.convexOAuthAccessToken) {
-      const errUrl = new URL('/', request.url);
-      errUrl.searchParams.set('error', 'convex_not_connected');
-      return NextResponse.redirect(errUrl);
+      return errorRedirect('convex_not_connected');
     }
 
     // Decide whether this project may provision a NEW platform-managed Convex
@@ -231,9 +236,9 @@ export async function GET(request: Request) {
         // 'platform' preference isn't treated as explicit — those users just
         // get a no-backend project instead of an error on every create.
         const explicitlyRequestedPlatform =
-          backendTypeParam === 'platform' ||
+          backendRequest === 'platform' ||
           (managedConvexEnabled && creds.convexBackendPreference === 'platform');
-        if (!supportsNoBackend || seedSlug || explicitlyRequestedPlatform) {
+        if (!supportsNoBackend || seedSlug || explicitlyRequestedPlatform || hackathon?.backendRequired) {
           return errorRedirect(
             !managedConvexEnabled
               ? 'managed_convex_disabled'
@@ -242,6 +247,12 @@ export async function GET(request: Request) {
         }
         backendType = 'none';
       }
+    }
+
+    // Every project in this hackathon gets a backend, and the contestant's own
+    // options came to none.
+    if (hackathon?.backendRequired && backendType === 'none') {
+      return errorRedirect('hackathon_backend_required');
     }
 
     // Resolve the source bundle for a template fork (seeds the new sandbox on
@@ -303,7 +314,15 @@ export async function GET(request: Request) {
       return errorRedirect('workspace_owner_limit');
     }
     if (target.workspaceId) await resyncWorkspaceSwitches(project.id);
-    if (hackathon) await tagProjectIfInHackathon(project.id, userId, name, hackathon);
+    if (hackathon) {
+      await tagProjectIfInHackathon(project.id, userId, name, hackathon.hackathon);
+      // The lineup model the contestant picked: the workspace opens on this thread.
+      if (hackathon.firstThreadModel) {
+        await createThread(project, userId, hackathon.firstThreadModel).catch((err) =>
+          console.error('[start] could not create the first hackathon thread:', err),
+        );
+      }
+    }
 
     if (backendType === 'none') {
       // No backend selected — skip provisioning entirely. The project will use
@@ -337,13 +356,7 @@ export async function GET(request: Request) {
         await db.delete(projects).where(eq(projects.id, project.id));
         const msg = error instanceof Error ? error.message : String(error);
         console.error('BYOC Convex provisioning failed:', msg);
-        const errUrl = new URL('/', request.url);
-        if (isConvexQuotaError(msg)) {
-          errUrl.searchParams.set('error', 'convex_quota');
-        } else {
-          errUrl.searchParams.set('error', 'convex_provision_failed');
-        }
-        return NextResponse.redirect(errUrl);
+        return errorRedirect(isConvexQuotaError(msg) ? 'convex_quota' : 'convex_provision_failed');
       }
     } else {
       // Platform-managed: provision under our account
@@ -369,9 +382,7 @@ export async function GET(request: Request) {
           const msg = error instanceof Error ? error.message : String(error);
           if (isConvexQuotaError(msg)) {
             console.error('Convex quota reached, cannot create project:', msg);
-            const errUrl = new URL('/', request.url);
-            errUrl.searchParams.set('error', 'convex_quota');
-            return NextResponse.redirect(errUrl);
+            return errorRedirect('convex_quota');
           }
           console.error('Failed to provision Convex backend:', error);
         }
@@ -390,6 +401,6 @@ export async function GET(request: Request) {
     // The workspace was deleted between the check and the insert (its FK).
     if (isWorkspaceReferenceError(err)) return errorRedirect('workspace_not_found');
     console.error('Failed to start project:', err);
-    return NextResponse.redirect(new URL('/', request.url));
+    return NextResponse.redirect(new URL(hackathonParam ? '/hackathon' : '/', request.url));
   }
 }

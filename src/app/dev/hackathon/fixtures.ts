@@ -17,6 +17,8 @@ import type {
 } from '@/lib/hackathon/admin-types';
 import {
   effectiveStatus,
+  hackathonBackendOf,
+  hackathonPlatformsOf,
   type HackathonModelPublic,
   type HackathonStateResponse,
   type HackathonStatus,
@@ -162,6 +164,8 @@ export function createDemo(status: HackathonStatus, now = Date.now()): DemoState
       settings: {
         allowPersonalModels: false,
         convexMode: 'hackathon',
+        platforms: 'both',
+        backend: 'optional',
         totalBudgetUsd: 300,
         perUserBudgetUsd: 25,
         criteria: [
@@ -402,6 +406,9 @@ export function demoContestant(state: DemoState, origin: string, now = Date.now(
       allowPersonalModels: Boolean(h.settings.allowPersonalModels),
       submissionsLocked: Boolean(h.settings.submissionsLocked),
       providesConvex: h.settings.convexMode === 'hackathon',
+      platforms: hackathonPlatformsOf(h.settings),
+      backend: hackathonBackendOf(h.settings),
+      databaseSource: h.settings.convexMode === 'hackathon' ? 'hackathon' : 'own',
       announcement: h.announcement,
       participantCount: 14,
     },

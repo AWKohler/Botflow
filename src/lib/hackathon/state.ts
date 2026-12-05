@@ -10,6 +10,8 @@ import { getDb } from "@/db";
 import { hackathonParticipants, hackathonProjects, projects } from "@/db/schema";
 import { redis } from "@/lib/redis";
 import {
+  hackathonBackendOf,
+  hackathonPlatformsOf,
   EMPTY_HACKATHON_STATE,
   effectiveStatus,
   type HackathonProjectPublic,
@@ -57,6 +59,9 @@ export async function toHackathonPublic(hackathon: HackathonRuntime, now: number
     allowPersonalModels: Boolean(hackathon.settings.allowPersonalModels),
     submissionsLocked: Boolean(hackathon.settings.submissionsLocked) || status === "judging" || status === "complete",
     providesConvex: Boolean(await hackathonConvexConnection(hackathon).catch(() => null)),
+    platforms: hackathonPlatformsOf(hackathon.settings),
+    backend: hackathonBackendOf(hackathon.settings),
+    databaseSource: hackathon.settings.convexMode === "hackathon" ? "hackathon" : "own",
     announcement: hackathon.announcement,
     participantCount: await participantCount(hackathon.id).catch(() => 0),
   };

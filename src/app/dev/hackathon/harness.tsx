@@ -7,6 +7,7 @@
  * controls can be clicked through: start the clock, switch a model off,
  * reveal a winner. Everything else goes to the network as usual.
  */
+import { LandingHackathonNotice } from '@/components/hackathon/landing-notice';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { HackathonDashboard } from '@/components/hackathon/admin/dashboard';
 import { HackathonList } from '@/components/hackathon/admin/hackathon-list';
@@ -27,7 +28,7 @@ import {
   type DemoState,
 } from './fixtures';
 
-export type HarnessView = 'list' | 'admin' | 'stage' | 'home' | 'join' | 'editor' | 'picker';
+export type HarnessView = 'list' | 'admin' | 'stage' | 'home' | 'join' | 'editor' | 'picker' | 'landing';
 
 const MIN = 60_000;
 
@@ -266,6 +267,15 @@ export function HackathonHarness({ view, status, joined }: { view: HarnessView; 
       {view === 'stage' && <HackathonStage hackathonId={DEMO_ID} />}
       {(view === 'home' || view === 'join') && <HackathonHome />}
       {view === 'picker' && <PickerDemo />}
+      {view === 'landing' && (
+        // The notice a contestant sees above the landing page's prompt box.
+        <div className="min-h-dvh bg-[var(--sand-bg)] px-4 pt-16 sm:px-6">
+          <div className="mx-auto w-full max-w-3xl">
+            <LandingHackathonNotice className="mb-5" />
+            <div className="h-40 rounded-2xl border border-[var(--sand-border)] bg-[var(--sand-elevated)] sm:rounded-3xl" aria-hidden />
+          </div>
+        </div>
+      )}
       {view === 'editor' && (
         <>
           <HackathonEditorBar projectId="00000001-0000-4000-8000-000000000001" />

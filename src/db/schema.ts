@@ -1156,8 +1156,16 @@ export type SimHostRow = typeof simHosts.$inferSelect;
 export interface HackathonSettings {
   /** Contestants may also pick their own models (plan, keys, credits) in hackathon projects. */
   allowPersonalModels?: boolean;
-  /** 'hackathon': new projects get a Convex backend on the hackathon's Convex sign-in. */
+  /**
+   * Where a hackathon project's database is created. 'hackathon': on the
+   * hackathon's Convex sign-in, for everyone (contestants' own options don't
+   * apply). 'byoc' (the name is historical): the contestant's usual options.
+   */
   convexMode?: 'byoc' | 'hackathon';
+  /** Which kinds of project contestants can start. Unset: 'both'. */
+  platforms?: 'web' | 'swift' | 'both';
+  /** 'optional' (unset): contestants choose; 'required': every project gets one; 'off': frontend only. */
+  backend?: 'optional' | 'required' | 'off';
   /** Real-money caps in USD (usage covered by a Claude/ChatGPT plan doesn't count). */
   totalBudgetUsd?: number | null;
   perUserBudgetUsd?: number | null;

@@ -9,7 +9,7 @@
  */
 import { getUserCredentials } from "@/lib/user-credentials";
 import { resolveConvexTeamSlug } from "@/lib/convex-user-provision";
-import { hackathonIdForProject, type HackathonRuntime } from "./store";
+import { getHackathon, hackathonIdForProject, type HackathonRuntime } from "./store";
 import { hackathonPrincipal } from "./turn";
 
 export interface HackathonConvexConnection {
@@ -33,9 +33,18 @@ export async function hackathonConvexConnection(
  * own, or, for a project created in a hackathon, the hackathon's.
  */
 export async function convexOAuthTokenForProject(projectId: string, userId: string): Promise<string | null> {
-  const own = (await getUserCredentials(userId)).convexOAuthAccessToken;
-  if (own) return own;
   const hackathonId = await hackathonIdForProject(projectId).catch(() => null);
-  if (!hackathonId) return null;
-  return (await getUserCredentials(hackathonPrincipal(hackathonId))).convexOAuthAccessToken;
+  const hackathonToken = async () =>
+    hackathonId ? (await getUserCredentials(hackathonPrincipal(hackathonId))).convexOAuthAccessToken : null;
+  // In a hackathon whose databases live on its own account, that account
+  // holds this project's deployment even when the contestant has a Convex
+  // connection of their own.
+  if (hackathonId) {
+    const hackathon = await getHackathon(hackathonId).catch(() => null);
+    if (hackathon?.settings.convexMode === "hackathon") {
+      const token = await hackathonToken();
+      if (token) return token;
+    }
+  }
+  return (await getUserCredentials(userId)).convexOAuthAccessToken ?? (await hackathonToken());
 }

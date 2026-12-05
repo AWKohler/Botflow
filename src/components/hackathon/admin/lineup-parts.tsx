@@ -5,7 +5,7 @@
  * confirm dialog, row menu, money field, and the draft/toggle hooks that keep
  * typing safe while the page refreshes in the background.
  */
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import { Check, Copy, Loader2, MoreHorizontal } from 'lucide-react';
 import type { AgentBackend } from '@/lib/agent/backend-resolution';
 import { Notice } from '@/components/ui/badge';
@@ -304,6 +304,120 @@ export function useInstantToggle(
       .finally(() => setPending(null));
   }, []);
   return { checked: pending ?? server, busy: pending !== null, onChange };
+}
+
+/** A choice saved the moment it is picked (useInstantToggle for more than two options). */
+export function useInstantChoice<T extends string>(
+  server: T,
+  save: (next: T) => Promise<void>,
+  onError: (message: string) => void,
+): { value: T; busy: boolean; onChange: (next: T) => void } {
+  const [pending, setPending] = useState<T | null>(null);
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  const errorRef = useRef(onError);
+  errorRef.current = onError;
+  const onChange = useCallback((next: T) => {
+    setPending(next);
+    saveRef
+      .current(next)
+      .catch((err) => errorRef.current(errorText(err)))
+      .finally(() => setPending(null));
+  }, []);
+  return { value: pending ?? server, busy: pending !== null, onChange };
+}
+
+export interface ChoiceOption<T extends string> {
+  value: T;
+  title: ReactNode;
+  description?: ReactNode;
+  icon?: ComponentType<{ className?: string; strokeWidth?: number }>;
+}
+
+/**
+ * One of a few options, as cards side by side (stacked on a phone). A real
+ * radio group: one tab stop, arrow keys move the choice, Home/End jump.
+ */
+export function ChoiceCards<T extends string>({
+  label,
+  options,
+  value,
+  onChange,
+  disabled,
+  className,
+}: {
+  /** Names the group for screen readers. */
+  label: string;
+  options: readonly ChoiceOption<T>[];
+  value: T;
+  onChange: (next: T) => void;
+  disabled?: boolean;
+  className?: string;
+}) {
+  const refs = useRef<(HTMLButtonElement | null)[]>([]);
+  const selectedIndex = Math.max(0, options.findIndex((o) => o.value === value));
+  const move = (index: number) => {
+    const next = (index + options.length) % options.length;
+    refs.current[next]?.focus();
+    if (options[next].value !== value) onChange(options[next].value);
+  };
+  return (
+    <div
+      role="radiogroup"
+      aria-label={label}
+      aria-disabled={disabled || undefined}
+      className={cn('grid gap-2', options.length === 3 ? 'sm:grid-cols-3' : 'sm:grid-cols-2', className)}
+    >
+      {options.map((option, i) => {
+        const active = option.value === value;
+        const Icon = option.icon;
+        return (
+          <button
+            key={option.value}
+            ref={(el) => {
+              refs.current[i] = el;
+            }}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            tabIndex={i === selectedIndex ? 0 : -1}
+            disabled={disabled}
+            onClick={() => {
+              if (!active) onChange(option.value);
+            }}
+            onKeyDown={(e) => {
+              const key = e.key;
+              if (key === 'ArrowRight' || key === 'ArrowDown') move(i + 1);
+              else if (key === 'ArrowLeft' || key === 'ArrowUp') move(i - 1);
+              else if (key === 'Home') move(0);
+              else if (key === 'End') move(options.length - 1);
+              else return;
+              e.preventDefault();
+            }}
+            className={cn(
+              'flex min-w-0 items-start gap-2.5 rounded-xl border p-3 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-accent/50 disabled:cursor-not-allowed disabled:opacity-60',
+              active ? 'border-accent bg-accent-soft' : 'border-border bg-bg hover:border-border-strong hover:bg-elevated',
+            )}
+          >
+            {Icon && (
+              <span
+                className={cn(
+                  'mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border',
+                  active ? 'border-accent/30 bg-bg text-accent' : 'border-border bg-elevated text-muted',
+                )}
+              >
+                <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </span>
+            )}
+            <span className="min-w-0 flex-1">
+              <span className={cn('block text-sm font-medium', active ? 'text-accent' : 'text-fg')}>{option.title}</span>
+              {option.description && <span className="mt-0.5 block text-xs leading-relaxed text-muted">{option.description}</span>}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
 }
 
 /** A switch with its label and explanation; the whole setting on one row. */

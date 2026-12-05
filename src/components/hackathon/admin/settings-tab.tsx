@@ -2,13 +2,24 @@
 
 /**
  * The Settings tab: what contestants read, the length of the build window,
- * who may join, which models they may use, budgets, the Convex account for
- * their databases, and deleting the hackathon.
+ * who may join, which models they may use, budgets, what new projects may
+ * be (platforms, backends), the Convex account for their databases, and
+ * deleting the hackathon.
  */
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
-import { CheckCircle2 } from 'lucide-react';
-import { effectiveStatus, STATUS_LABEL } from '@/lib/hackathon/shared';
+import { Ban, CheckCircle2, Database, Globe, Layers, ListChecks, Smartphone } from 'lucide-react';
+import {
+  BACKEND_POLICY_LABEL,
+  PLATFORMS_LABEL,
+  STATUS_LABEL,
+  effectiveStatus,
+  hackathonBackendOf,
+  hackathonPlatformsOf,
+  type HackathonBackendPolicy,
+  type HackathonPlatforms,
+} from '@/lib/hackathon/shared';
+import { isSwiftPlatformEnabled } from '@/lib/project-platform';
 import { Badge, Notice } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Dialog } from '@/components/ui/dialog';
@@ -19,6 +30,7 @@ import { Meter } from '@/components/panel/ui';
 import type { AdminTabProps } from './dashboard';
 import { adminApi, fmtMicros } from './data';
 import {
+  ChoiceCards,
   ConfirmDialog,
   MoneyInput,
   Panel,
@@ -28,7 +40,9 @@ import {
   numberOrNull,
   numberText,
   useDraft,
+  useInstantChoice,
   useInstantToggle,
+  type ChoiceOption,
 } from './lineup-parts';
 
 const MIN_MINUTES = 5;
@@ -40,6 +54,12 @@ const CONVEX_ERRORS: Record<string, string> = {
   token_exchange: 'Convex didn’t accept the sign-in. Try again.',
   server: 'The connection couldn’t be saved. Try again.',
 };
+
+const BACKEND_OPTIONS: readonly ChoiceOption<HackathonBackendPolicy>[] = [
+  { value: 'optional', title: BACKEND_POLICY_LABEL.optional, icon: ListChecks, description: 'Each project gets a backend unless its contestant picks none.' },
+  { value: 'required', title: BACKEND_POLICY_LABEL.required, icon: Database, description: 'Every project gets one. “No backend” isn’t offered.' },
+  { value: 'off', title: BACKEND_POLICY_LABEL.off, icon: Ban, description: 'Frontend only: no database, no server functions.' },
+];
 
 /** "3 hours", "1 hour 30 minutes", "45 minutes". */
 function lengthText(minutes: number): string {
@@ -233,6 +253,31 @@ export function SettingsTab({ hackathonId, detail, live, refresh }: AdminTabProp
   };
   const billedMicros = live?.totals?.billedMicros ?? null;
   const totalBudgetMicros = settings.totalBudgetUsd != null ? settings.totalBudgetUsd * 1_000_000 : null;
+
+  /* ------------------------------- new projects ------------------------------ */
+
+  const swiftOnDeployment = isSwiftPlatformEnabled();
+  const platforms = useInstantChoice<HackathonPlatforms>(
+    hackathonPlatformsOf(settings),
+    async (next) => {
+      await patch({ settings: { platforms: next } });
+      await refresh();
+    },
+    notSaved,
+  );
+  const backendPolicy = useInstantChoice<HackathonBackendPolicy>(
+    hackathonBackendOf(settings),
+    async (next) => {
+      await patch({ settings: { backend: next } });
+      await refresh();
+    },
+    notSaved,
+  );
+  const platformOptions: readonly ChoiceOption<HackathonPlatforms>[] = [
+    { value: 'both', title: PLATFORMS_LABEL.both, icon: Layers, description: 'Contestants pick for each project.' },
+    { value: 'web', title: PLATFORMS_LABEL.web, icon: Globe, description: 'Web apps only.' },
+    { value: 'swift', title: PLATFORMS_LABEL.swift, icon: Smartphone, description: 'Native iOS apps only.' },
+  ];
 
   /* ---------------------------------- convex -------------------------------- */
 
@@ -549,6 +594,46 @@ export function SettingsTab({ hackathonId, detail, live, refresh }: AdminTabProp
       </Panel>
 
       <Panel
+        title="New projects"
+        description="What contestants can start from the hackathon page. Changes apply to the next project anyone starts; existing projects keep what they have."
+      >
+        <div className="space-y-6">
+          <div>
+            <div className="text-sm font-medium text-fg">Platforms</div>
+            <p className="mt-0.5 text-[13px] leading-relaxed text-muted">
+              A hackathon that allows Swift gives its contestants Swift projects, whatever their plan.
+            </p>
+            <ChoiceCards
+              className="mt-3"
+              label="Platforms contestants can build for"
+              options={platformOptions}
+              value={platforms.value}
+              onChange={platforms.onChange}
+            />
+            {!swiftOnDeployment && platforms.value !== 'web' && (
+              <Notice tone="warning" className="mt-3">
+                Swift is switched off on this deployment, so contestants only see Web
+                {platforms.value === 'swift' ? ', and with Swift only they can’t start a project at all' : ''}.
+              </Notice>
+            )}
+          </div>
+          <div>
+            <div className="text-sm font-medium text-fg">Backends</div>
+            <p className="mt-0.5 text-[13px] leading-relaxed text-muted">
+              A Convex database and server functions for each project. Where they’re created is set under Convex below.
+            </p>
+            <ChoiceCards
+              className="mt-3"
+              label="Backends for new projects"
+              options={BACKEND_OPTIONS}
+              value={backendPolicy.value}
+              onChange={backendPolicy.onChange}
+            />
+          </div>
+        </div>
+      </Panel>
+
+      <Panel
         title="Convex"
         description="Databases for contestants’ projects. A Convex account connected here belongs to the hackathon, not to your personal account."
         action={
@@ -585,13 +670,13 @@ export function SettingsTab({ hackathonId, detail, live, refresh }: AdminTabProp
             )}
           </div>
           <SettingRow
-            title="New hackathon projects get a database on this Convex account"
+            title="Create every hackathon project’s database on this account"
             description={
               <>
-                <span className={convexMode.checked ? 'font-medium text-fg' : undefined}>On:</span> a project made during the hackathon gets its database
-                here, with nothing for the contestant to connect.
+                <span className={convexMode.checked ? 'font-medium text-fg' : undefined}>On:</span> every contestant’s database goes here, with nothing
+                to connect. Their own Convex accounts and plans don’t apply.
                 <br />
-                <span className={convexMode.checked ? undefined : 'font-medium text-fg'}>Off:</span> contestants use Botflow’s usual Convex options: their
+                <span className={convexMode.checked ? undefined : 'font-medium text-fg'}>Off:</span> contestants use Botflow’s usual options: their
                 plan’s managed backend, or connecting their own account.
               </>
             }
@@ -601,16 +686,26 @@ export function SettingsTab({ hackathonId, detail, live, refresh }: AdminTabProp
                 onChange={convexMode.onChange}
                 // Without an account it can only be switched off.
                 disabled={convexMode.busy || (!convex.connected && !convexMode.checked)}
-                aria-label="New hackathon projects get a database on this Convex account"
+                aria-label="Create every hackathon project’s database on this Convex account"
               />
             }
           />
           {!convex.connected && !convexMode.checked && <p className="text-xs text-muted">Connect Convex to switch this on.</p>}
-          {!convex.connected && convexMode.checked && (
-            <Notice tone="warning">
-              This is on, but no Convex account is connected, so new projects have no account to get a database on. Connect one, or switch it
-              off.
-            </Notice>
+          {backendPolicy.value === 'off' ? (
+            <Notice>Backends are off for this hackathon (New projects, above), so this has no effect.</Notice>
+          ) : (
+            !convex.connected &&
+            convexMode.checked &&
+            (backendPolicy.value === 'required' ? (
+              <Notice tone="danger">
+                Every project needs a backend and no Convex account is connected, so contestants can’t start projects at all. Connect one, or
+                switch this off.
+              </Notice>
+            ) : (
+              <Notice tone="warning">
+                No Convex account is connected, so contestants can only start projects without a backend. Connect one, or switch this off.
+              </Notice>
+            ))
           )}
         </div>
       </Panel>

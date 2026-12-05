@@ -264,7 +264,7 @@ export async function getParticipant(hackathonId: string, userId: string): Promi
 }
 
 /** How long a finished hackathon stays on its contestants' Hackathon tab. */
-const RESULTS_VISIBLE_MS = 7 * 24 * 60 * 60 * 1000;
+export const RESULTS_VISIBLE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * The hackathon this user is in right now: the newest one they joined that

@@ -41,9 +41,28 @@ after it completes. One hackathon at a time per person.
 
 ## Projects and threads
 
-- A project created by a contestant while the clock runs is tagged in
-  `hackathon_projects` (`/start` and `POST /api/projects`). Nothing is added to
-  `projects`. Only tagged projects can be submitted or run the lineup.
+- A project belongs to a hackathon only when it is started for it: the
+  Hackathon page's prompt box sends `/start?hackathon=<id>`, and
+  `hackathonCreation()` (`src/lib/hackathon/creation.ts`) applies the
+  hackathon's rules while its clock runs (not in the lobby or while paused).
+  The project is then tagged in `hackathon_projects`; nothing is added to
+  `projects`. Projects started anywhere else (the landing page, which shows
+  contestants a notice pointing to the Hackathon page, `POST /api/projects`,
+  the iOS app) are the person's own. Only tagged projects can be submitted or
+  run the lineup.
+- What can be started is set under Settings → New projects:
+  `settings.platforms` (`both`, the default; `web`; `swift`) and
+  `settings.backend` (`optional`, the default: contestants choose;
+  `required`: every project gets one and "No backend" isn't offered; `off`:
+  frontend only). The server enforces both; errors go back to
+  `/hackathon?error=<code>`.
+- A Swift project started for a hackathon may use Swift whatever its owner's
+  plan (`swiftProjectForbidden` asks `hackathonGrantsSwift` when the plan says
+  no), until a week after the results. Switching Swift off later doesn't take
+  it away from projects already started.
+- The prompt box also picks the lineup model the first thread runs
+  (`hackathonModel=<entry id>`; left alone, the thread follows the default),
+  and asks for the project's name, which the judges and the stage show.
 - A thread's `chat_sessions.model` holds a Botflow model id or a hackathon
   reference: `hk:default` (whatever the default entry is at the time) or
   `hk:<entry id>`. `threadModel()` maps a reference to the default Botflow
@@ -134,12 +153,18 @@ plan). The admin's Usage tab can leave plan-covered usage out.
 
 With `settings.convexMode = "hackathon"` and a Convex account connected to the
 hackathon (the normal Convex OAuth flow with `?hackathon=<id>`; the callback
-stores the token on the service principal), a contestant's new project gets
-its database on that account: stored like bring-your-own Convex
-(`backendType: 'user'`), so no managed-Convex cap, poller or cleanup applies.
-Asking for no backend, or having one's own Convex connected and chosen, still
-wins. Convex steps that need an OAuth token for such a project
-(`convexOAuthTokenForProject`) fall back to the hackathon's.
+stores the token on the service principal), every hackathon project that has a
+backend gets its database on that account, whatever the contestant's own plan
+or Convex connection: stored like bring-your-own Convex (`backendType:
+'user'`), so no managed-Convex cap, poller or cleanup applies. Whether a
+project has a backend at all follows `settings.backend`. With no account
+connected, only projects without a backend can be started (none at all when
+backends are required). Convex steps that need an OAuth token for such a
+project (`convexOAuthTokenForProject`) use the hackathon's.
+
+With `convexMode = "byoc"` contestants get their usual options (their plan's
+managed backend, or their own Convex account), and a required backend that
+those options can't provide is refused rather than dropped.
 
 ## What the admin sees
 

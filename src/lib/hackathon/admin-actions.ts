@@ -110,6 +110,8 @@ const patchSchema = z
       .object({
         allowPersonalModels: z.boolean(),
         convexMode: z.enum(["byoc", "hackathon"]),
+        platforms: z.enum(["web", "swift", "both"]),
+        backend: z.enum(["optional", "required", "off"]),
         totalBudgetUsd: usd,
         perUserBudgetUsd: usd,
         criteria: z.array(criterionSchema).min(1).max(8),

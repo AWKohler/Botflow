@@ -22,7 +22,6 @@ import { isManagedConvexEnabled, normalizeProjectPlatform, normalizeBackendType,
 import { isModelDisabled, modelDisabledReason, resolveModelId } from '@/lib/agent/models';
 import { chooseProviderForNewProject } from '@/lib/sandbox-provider';
 import { canUseSwift } from '@/lib/swift-access';
-import { tagProjectIfInHackathon } from '@/lib/hackathon/store';
 
 export async function GET() {
   try {
@@ -244,9 +243,6 @@ export async function POST(request: NextRequest) {
         tier: limits.tier,
       });
     }
-
-    // Created by a contestant while a hackathon's clock runs: it is the hackathon's.
-    if (!target.onBehalfOfOwner) await tagProjectIfInHackathon(newProject.id, userId, newProject.name);
 
     if (target.workspaceId) {
       await resyncWorkspaceSwitches(newProject.id);

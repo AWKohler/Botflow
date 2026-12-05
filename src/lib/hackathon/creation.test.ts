@@ -1,17 +1,18 @@
 /**
- * Creating a project while a hackathon's clock runs: it becomes the
- * hackathon's, and when the hackathon brings its own Convex sign-in its
- * database is created there. Plus connecting that Convex account, which only
+ * Starting a project for a hackathon (from its page): it becomes the
+ * hackathon's, under the hackathon's rules on platforms and backends, and
+ * when the hackathon brings its own Convex sign-in its database is created
+ * there. Plus connecting that Convex account, which only
  * the admin can do and which never lands on a person's own account.
  */
 import { http, HttpResponse } from 'msw';
 import { describe, expect, test, vi } from 'vitest';
-import { hackathonProjects, projects } from '@/db/schema';
+import { chatSessions, hackathonProjects, projects } from '@/db/schema';
 import { signConvexOAuthState } from '@/lib/convex-oauth-state';
 import { getUserCredentials, setUserCredentials } from '@/lib/user-credentials';
 import { createUser, signInAs } from '@/test/auth';
 import { currentTestDb, setupTestDb } from '@/test/db';
-import { control, draftHackathon, joinAs, openHackathon, startedHackathon } from '@/test/hackathon';
+import { addModel, control, draftHackathon, joinAs, openHackathon, startedHackathon } from '@/test/hackathon';
 import { server } from '@/test/network';
 import { callRoute, readJson } from '@/test/route';
 import { convexOAuthTokenForProject } from './convex';
@@ -50,46 +51,60 @@ function mockConvexCreate() {
   return calls;
 }
 
-describe('/start during a hackathon', () => {
-  test("a contestant's new project is the hackathon's; the same person's project before the start is not", async () => {
+describe('/start for a hackathon', () => {
+  /** What the hackathon page sends. */
+  const forHackathon = (h: { id: string }, query: Record<string, string> = {}) => start({ hackathon: h.id, ...query });
+  const errorOf = (res: Response) => new URL(res.headers.get('location') ?? '', 'http://x').searchParams.get('error');
+
+  test('only a project started for the hackathon is its; the landing page makes a personal one, even mid-event', async () => {
     const h = await openHackathon();
     await joinAs(h, 'u1');
     await signInAs('u1');
+    // The clock hasn't started: nothing can be entered yet.
+    const early = await forHackathon(h, { backendType: 'none' });
+    expect(early.headers.get('location')).toMatch(/\/hackathon\?error=hackathon_not_live/);
+    expect(await db().select().from(projects)).toEqual([]);
+
+    await control(h.id, { action: 'start' });
     expect((await start({ backendType: 'none' })).headers.get('location')).toMatch(/\/workspace\//);
     expect(await db().select().from(hackathonProjects)).toEqual([]);
 
-    await control(h.id, { action: 'start' });
-    const res = await start({ backendType: 'none' });
+    const res = await forHackathon(h, { backendType: 'none' });
     expect(res.headers.get('location')).toMatch(/\/workspace\//);
     const tagged = await db().select().from(hackathonProjects);
     expect(tagged).toHaveLength(1);
     expect(tagged[0]).toMatchObject({ hackathonId: h.id, userId: 'u1' });
   });
 
-  test('someone who is not a contestant creates an ordinary project', async () => {
-    await startedHackathon();
+  test('someone who is not a contestant, or a paused clock, gets nothing', async () => {
+    const h = await startedHackathon();
     await signInAs('stranger');
-    await start({ backendType: 'none' });
-    expect(await db().select().from(projects)).toHaveLength(1);
-    expect(await db().select().from(hackathonProjects)).toEqual([]);
+    expect(errorOf(await forHackathon(h, { backendType: 'none' }))).toBe('hackathon_not_live');
+    await joinAs(h, 'u1');
+    await control(h.id, { action: 'pause' });
+    await signInAs('u1');
+    expect(errorOf(await forHackathon(h, { backendType: 'none' }))).toBe('hackathon_not_live');
+    expect(await db().select().from(projects)).toEqual([]);
   });
 
-  test("with the hackathon's Convex account, a free contestant gets a database there without connecting anything", async () => {
+  test("with the hackathon's Convex account, every contestant's database goes there, even one with Convex of their own", async () => {
     const h = await startedHackathon({ settings: { convexMode: 'hackathon' } });
     await setUserCredentials(hackathonPrincipal(h.id), { convexOAuthAccessToken: 'team:acme-jam|hackathon-jwt' });
     await joinAs(h, 'u1'); // free plan, no Convex connection of their own
+    await createUser({ id: 'u2', privateMetadata: { convexOAuthAccessToken: 'team:mine|own-jwt', convexBackendPreference: 'user', convexTeamId: 'mine' } });
+    await joinAs(h, 'u2');
     const calls = mockConvexCreate();
+
     await signInAs('u1');
-
-    const res = await start();
+    const res = await forHackathon(h, { backendType: 'hackathon' });
     expect(res.headers.get('location')).toMatch(/\/workspace\/.*backendType=user/);
-    expect(calls).toHaveLength(1);
-    expect(calls[0].authorization).toBe('Bearer team:acme-jam|hackathon-jwt');
-    expect(calls[0].body).toMatchObject({ team: 'acme-jam' });
+    await signInAs('u2');
+    await forHackathon(h, { backendType: 'user' });
 
-    const [project] = await db().select().from(projects);
-    expect(project).toMatchObject({
-      userId: 'u1',
+    expect(calls.map((c) => c.authorization)).toEqual(['Bearer team:acme-jam|hackathon-jwt', 'Bearer team:acme-jam|hackathon-jwt']);
+    expect(calls[0].body).toMatchObject({ team: 'acme-jam' });
+    const rows = await db().select().from(projects);
+    expect(rows.find((p) => p.userId === 'u1')).toMatchObject({
       backendType: 'user',
       userConvexUrl: 'https://happy-otter-1.convex.cloud',
       userConvexDeployKey: 'prod:happy-otter-1|admin-key',
@@ -97,51 +112,104 @@ describe('/start during a hackathon', () => {
     });
     // Nothing was written to the contestant's own connections.
     expect((await getUserCredentials('u1')).convexOAuthAccessToken).toBeNull();
-    // Later Convex steps on that project (auth setup) find the hackathon's token.
-    expect(await convexOAuthTokenForProject(project.id, 'u1')).toBe('team:acme-jam|hackathon-jwt');
+    // Later Convex steps (auth setup) use the account that holds the deployment.
+    for (const p of rows) expect(await convexOAuthTokenForProject(p.id, p.userId)).toBe('team:acme-jam|hackathon-jwt');
   });
 
-  test('a leftover "no backend" preference is not a request for none; the landing page asks for the hackathon\'s by name', async () => {
-    const h = await startedHackathon({ settings: { convexMode: 'hackathon' } });
-    await setUserCredentials(hackathonPrincipal(h.id), { convexOAuthAccessToken: 'team:acme-jam|hackathon-jwt' });
-    await createUser({ id: 'u1', privateMetadata: { convexBackendPreference: 'none' } });
-    await joinAs(h, 'u1');
-    const calls = mockConvexCreate();
-    await signInAs('u1');
-
-    await start();
-    await start({ backendType: 'hackathon' });
-    expect(calls).toHaveLength(2);
-    expect((await db().select().from(projects)).map((p) => p.backendType)).toEqual(['user', 'user']);
-  });
-
-  test('asking for no backend still wins; with the mode off the usual rules apply', async () => {
+  test('backends: contestants choose, every project gets one, or none do', async () => {
     const h = await startedHackathon({ settings: { convexMode: 'hackathon' } });
     await setUserCredentials(hackathonPrincipal(h.id), { convexOAuthAccessToken: 'team:acme-jam|hackathon-jwt' });
     await joinAs(h, 'u1');
     const calls = mockConvexCreate();
     await signInAs('u1');
+    const { updateHackathon } = await import('./admin-actions');
+    const backends = async () => (await db().select().from(projects)).map((p) => p.backendType);
 
-    await start({ backendType: 'none' });
-    expect((await db().select().from(projects))[0].backendType).toBe('none');
+    await forHackathon(h, { backendType: 'none' });
+    expect(await backends()).toEqual(['none']);
+
+    await updateHackathon(h.id, { settings: { backend: 'required' } });
+    await forHackathon(h, { backendType: 'none' });
+    expect(calls).toHaveLength(1);
+
+    await updateHackathon(h.id, { settings: { backend: 'off' } });
+    await forHackathon(h, { backendType: 'hackathon' });
+    expect(calls).toHaveLength(1);
+    expect((await backends()).sort()).toEqual(['none', 'none', 'user']);
+  });
+
+  test("databases on the hackathon's account with none connected: refused, nothing created", async () => {
+    const h = await startedHackathon({ settings: { convexMode: 'hackathon' } });
+    await joinAs(h, 'u1');
+    await signInAs('u1');
+    expect(errorOf(await forHackathon(h, { backendType: 'hackathon' }))).toBe('hackathon_database_unavailable');
+    // Asking for no backend doesn't need the account.
+    expect((await forHackathon(h, { backendType: 'none' })).headers.get('location')).toMatch(/\/workspace\//);
+    expect(await db().select().from(projects)).toHaveLength(1);
+  });
+
+  test("contestants' own options: the usual rules, but a required backend is never quietly dropped", async () => {
+    const h = await startedHackathon({ settings: { convexMode: 'byoc' } });
+    await joinAs(h, 'u1'); // free plan, no Convex of their own
+    await signInAs('u1');
+    await forHackathon(h);
+    expect((await db().select().from(projects)).map((p) => p.backendType)).toEqual(['none']);
 
     const { updateHackathon } = await import('./admin-actions');
-    await updateHackathon(h.id, { settings: { convexMode: 'byoc' } });
-    await start();
-    // A free plan with no Convex of its own: no backend, as outside a hackathon.
-    expect((await db().select().from(projects)).map((p) => p.backendType).sort()).toEqual(['none', 'none']);
-    expect(calls).toHaveLength(0);
+    await updateHackathon(h.id, { settings: { backend: 'required' } });
+    const res = await forHackathon(h, { backendType: 'none' });
+    expect(res.headers.get('location')).toMatch(/^http:\/\/[^/]+\/hackathon\?error=/);
+    expect(await db().select().from(projects)).toHaveLength(1);
   });
 
-  test("a contestant with their own Convex connected and chosen keeps using it", async () => {
-    const h = await startedHackathon({ settings: { convexMode: 'hackathon' } });
-    await setUserCredentials(hackathonPrincipal(h.id), { convexOAuthAccessToken: 'team:acme-jam|hackathon-jwt' });
-    await createUser({ id: 'u1', privateMetadata: { convexOAuthAccessToken: 'team:mine|own-jwt', convexBackendPreference: 'user', convexTeamId: 'mine' } });
+  test('platforms: Swift only where the hackathon allows it, and then whatever the plan', async () => {
+    process.env.NEXT_PUBLIC_ALLOW_PERSISTENT_EXP = 'true';
+    try {
+      const h = await startedHackathon({ settings: { platforms: 'web' } });
+      await joinAs(h, 'u1'); // free plan: no Swift of their own
+      await signInAs('u1');
+      expect(errorOf(await forHackathon(h, { platform: 'swift', backendType: 'none' }))).toBe('hackathon_platform');
+
+      const { updateHackathon } = await import('./admin-actions');
+      await updateHackathon(h.id, { settings: { platforms: 'swift' } });
+      expect(errorOf(await forHackathon(h, { platform: 'sandboxed-web', backendType: 'none' }))).toBe('hackathon_platform');
+      expect((await forHackathon(h, { platform: 'swift', backendType: 'none' })).headers.get('location')).toMatch(/\/workspace\//);
+      // Outside the hackathon the plan still decides.
+      expect(errorOf(await start({ platform: 'swift', backendType: 'none' }))).toBe('swift_requires_pro');
+
+      const [project] = await db().select().from(projects);
+      expect(project.platform).toBe('swift');
+      const { swiftProjectForbidden } = await import('@/lib/swift-access');
+      expect(await swiftProjectForbidden(project)).toBe(false);
+      // Switching Swift off later doesn't break projects already started.
+      await updateHackathon(h.id, { settings: { platforms: 'web' } });
+      expect(await swiftProjectForbidden(project)).toBe(false);
+      // A Swift project of their own, outside the hackathon, is still the plan's call.
+      expect(await swiftProjectForbidden({ ...project, id: '00000000-0000-4000-8000-000000000001' })).toBe(true);
+    } finally {
+      delete process.env.NEXT_PUBLIC_ALLOW_PERSISTENT_EXP;
+    }
+  });
+
+  test('the lineup model picked on the hackathon page is what the first thread runs', async () => {
+    const h = await startedHackathon();
+    const entry = await addModel(h.id, { label: 'Hackathon Sol' });
     await joinAs(h, 'u1');
-    const calls = mockConvexCreate();
     await signInAs('u1');
-    await start();
-    expect(calls[0].authorization).toBe('Bearer team:mine|own-jwt');
+    await forHackathon(h, { backendType: 'none', hackathonModel: entry });
+    const threads = await db().select().from(chatSessions);
+    expect(threads).toHaveLength(1);
+    expect(threads[0].model).toBe(`hk:${entry}`);
+  });
+
+  test('the projects API never makes a hackathon project', async () => {
+    const h = await startedHackathon();
+    await joinAs(h, 'u1');
+    await signInAs('u1');
+    const { POST } = await import('@/app/api/projects/route');
+    const res = await callRoute(POST, { method: 'POST', path: '/api/projects', body: { name: 'Side thing', platform: 'sandboxed-web', backendType: 'none' } });
+    expect(res.status).toBe(201);
+    expect(await db().select().from(hackathonProjects)).toEqual([]);
   });
 });
 

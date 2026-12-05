@@ -8,7 +8,9 @@ import { Badge, Notice } from '@/components/ui/badge';
 import { Button, buttonClass } from '@/components/ui/button';
 import { Card, SectionHeader } from '@/components/ui/card';
 import { EmptyState } from '@/components/ui/empty-state';
-import { Field, Hint, TextArea, TextInput } from '@/components/ui/field';
+import { Field, TextInput } from '@/components/ui/field';
+import { useToast } from '@/components/ui/toast';
+import { serif } from '@/components/landing/fonts';
 import { Markdown } from '@/components/ui/markdown';
 import { cn } from '@/lib/utils';
 import {
@@ -26,6 +28,7 @@ import {
 } from '@/lib/hackathon/shared';
 import { HackathonGlyph } from '../glyph';
 import { useHackathon, useHackathonClock, type UseHackathon } from '../use-hackathon';
+import { HackathonComposer } from './hackathon-composer';
 import { HackathonSubmitDialog } from './hackathon-submit-dialog';
 import {
   ProjectThumb,
@@ -43,8 +46,6 @@ import {
 
 /** How long the first answer may take before the page offers to try again. */
 const SLOW_MS = 8_000;
-/** The prompt travels in the address of /start; keep it well inside what browsers and proxies accept. */
-const PROMPT_MAX = 4_000;
 
 /**
  * The contestants' page: enter with a code, then the clock, the brief, the
@@ -232,12 +233,48 @@ function JoinCard({ running, refresh }: { running: boolean; refresh: () => Promi
 
 /* -------------------------------- the event -------------------------------- */
 
+/** What /start sends back to this page when it couldn't start a project. */
+const START_ERRORS: Record<string, { title: string; description: string }> = {
+  hackathon_not_live: { title: 'The clock isn’t running', description: 'Projects can be started for the hackathon only while its clock runs.' },
+  hackathon_platform: { title: 'Not in this hackathon', description: 'The organizer has limited which kinds of project can be started. Pick another tab.' },
+  hackathon_database_unavailable: { title: 'No database available', description: 'The hackathon’s database account isn’t connected. Start without a backend, or ask the organizer.' },
+  hackathon_backend_required: { title: 'A backend is required', description: 'Every project in this hackathon needs a backend. Choose one under the prompt.' },
+  hackathon_workspace: { title: 'Start it from here', description: 'Hackathon projects belong to you, not to a workspace.' },
+  convex_not_connected: { title: 'Convex not connected', description: 'Connect your Convex account, or choose another backend.' },
+  convex_provision_failed: { title: 'The database couldn’t be created', description: 'Convex didn’t create the project’s database. Try again.' },
+  convex_quota: { title: 'Convex project limit reached', description: 'That Convex account has no room for another project.' },
+  convex_limit_reached: { title: 'Managed Convex limit reached', description: 'Your plan’s managed backends are all in use. Choose another backend.' },
+  convex_requires_pro: { title: 'Managed Convex needs Pro or Max', description: 'Choose your own Convex account instead.' },
+  managed_convex_disabled: { title: 'Managed Convex is unavailable', description: 'Choose your own Convex account instead.' },
+  swift_requires_pro: { title: 'Swift isn’t available', description: 'This hackathon doesn’t include Swift projects.' },
+};
+
+function useStartFeedback() {
+  const { toast } = useToast();
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const error = params.get('error');
+    const connected = params.get('convex_connected') === '1';
+    const convexError = params.get('convex_error');
+    if (!error && !connected && !convexError) return;
+    if (error) toast(START_ERRORS[error] ?? { title: 'The project didn’t start', description: 'Something went wrong. Try again.' });
+    if (connected) toast({ title: 'Convex connected', description: 'Send your prompt again to start the project on it.' });
+    if (convexError) toast({ title: 'Convex wasn’t connected', description: 'Try connecting again, or choose another backend.' });
+    params.delete('error');
+    params.delete('convex_connected');
+    params.delete('convex_error');
+    const rest = params.toString();
+    window.history.replaceState(window.history.state, '', rest ? `/hackathon?${rest}` : '/hackathon');
+  }, [toast]);
+}
+
 function EventView({ hackathon, event, clock }: { hackathon: UseHackathon; event: HackathonPublic; clock: HackathonClock }) {
   const { state } = hackathon;
   const me = state.me;
   const removed = me?.status === 'removed';
   const competing = me?.status === 'active';
   const status = clock.status;
+  useStartFeedback();
 
   const [submitOpen, setSubmitOpen] = useSubmitPrompt(state, competing ? clock : null);
   const [preselectId, setPreselectId] = useState<string | null>(null);
@@ -258,11 +295,18 @@ function EventView({ hackathon, event, clock }: { hackathon: UseHackathon; event
   const submittedProject = state.projects.find((p) => p.id === me?.submittedProjectId) ?? null;
   // The server sends the lineup only while it can still be used.
   const showLineup = !removed && (status === 'open' || status === 'live' || status === 'paused');
+  const building = status === 'open' || status === 'live' || status === 'paused';
+  const composerReason =
+    status === 'open'
+      ? 'You can start a project once the organizer starts the clock.'
+      : status === 'paused'
+        ? 'The clock is paused. You can start a project when it resumes.'
+        : null;
 
   return (
     <>
-      <header>
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+      <section className="relative mx-auto max-w-3xl pt-2 text-center sm:pt-8">
+        <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5">
           <Badge tone={STATUS_TONE[status]}>{STATUS_LABEL[status]}</Badge>
           <span className="inline-flex items-center gap-1.5 text-xs text-muted">
             <Users aria-hidden="true" className="size-3.5" strokeWidth={1.75} />
@@ -271,52 +315,82 @@ function EventView({ hackathon, event, clock }: { hackathon: UseHackathon; event
             </span>
           </span>
         </div>
-        <h1 className="mt-2.5 text-2xl font-semibold tracking-tight text-fg [overflow-wrap:anywhere]">{event.name}</h1>
-        {event.tagline && <p className="mt-1.5 max-w-2xl text-sm leading-relaxed text-muted [overflow-wrap:anywhere]">{event.tagline}</p>}
+        <h1
+          className={cn(
+            serif.className,
+            'mt-4 text-4xl leading-[1.05] tracking-tight text-fg [overflow-wrap:anywhere] sm:text-6xl md:text-7xl',
+          )}
+        >
+          {event.name}
+        </h1>
+        {event.tagline && (
+          <p className="mx-auto mt-4 max-w-2xl text-base leading-relaxed text-muted [overflow-wrap:anywhere] sm:text-lg">{event.tagline}</p>
+        )}
         <span role="status" className="sr-only">
           {spoken}
         </span>
-      </header>
 
-      <div className={cn('mt-8 grid items-start gap-8', showLineup && 'lg:grid-cols-[minmax(0,1fr)_19rem]')}>
-        <div className={cn('min-w-0 space-y-8', !showLineup && 'max-w-4xl')}>
-          {removed && (
-            <Notice tone="danger" role="alert">
-              <span className="font-medium">The organizer removed you from this hackathon.</span> Its models are no longer
-              available to you, and you can&apos;t submit a project. Your projects are still yours.
-            </Notice>
-          )}
+        {removed && (
+          <Notice tone="danger" role="alert" className="mx-auto mt-8 max-w-xl text-left">
+            <span className="font-medium">The organizer removed you from this hackathon.</span> Its models are no longer
+            available to you, and you can&apos;t submit a project. Your projects are still yours.
+          </Notice>
+        )}
 
-          {status === 'complete' ? (
-            <Results results={state.results} />
-          ) : (
-            <ClockBlock
+        {status === 'live' || status === 'paused' ? (
+          <HeroClock clock={clock} />
+        ) : status === 'open' ? (
+          <p className="mt-8 inline-flex items-center gap-2 text-sm text-muted">
+            <span aria-hidden="true" className="relative flex size-2">
+              <span className="absolute inline-flex size-full rounded-full bg-info-solid opacity-60 motion-safe:animate-ping" />
+              <span className="relative inline-flex size-2 rounded-full bg-info-solid" />
+            </span>
+            Waiting for the organizer to start the clock · {formatWindow(clock.totalMs / 60_000)} to build
+          </p>
+        ) : status !== 'complete' ? (
+          <PhaseCard
+            event={event}
+            clock={clock}
+            competing={competing}
+            submittedProject={submittedProject}
+            hasProjects={state.projects.length > 0}
+            onSubmit={() => openSubmit()}
+          />
+        ) : null}
+
+        {announcement && (
+          <Notice tone="info" className="mx-auto mt-6 flex max-w-xl items-start gap-2.5 text-left">
+            <Megaphone aria-hidden="true" className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} />
+            <div className="min-w-0">
+              <p className="text-xs font-medium">
+                From the organizer
+                <span className="font-normal opacity-80"> · {announcementTime(announcement.at, state.serverNow)}</span>
+              </p>
+              <p className="mt-0.5 whitespace-pre-wrap text-fg [overflow-wrap:anywhere]">{announcement.text}</p>
+            </div>
+          </Notice>
+        )}
+
+        {competing && building && (
+          <div className="relative z-20 mt-8 max-sm:px-1.5">
+            <HackathonComposer
               event={event}
-              clock={clock}
-              competing={competing}
-              submittedProject={submittedProject}
-              hasProjects={state.projects.length > 0}
-              onSubmit={() => openSubmit()}
+              models={state.models}
+              defaultModelId={state.defaultModelId}
+              disabledReason={composerReason}
             />
-          )}
+          </div>
+        )}
+      </section>
 
-          {announcement && (
-            <Notice tone="info" className="flex items-start gap-2.5">
-              <Megaphone aria-hidden="true" className="mt-0.5 size-4 shrink-0" strokeWidth={1.75} />
-              <div className="min-w-0">
-                <p className="text-xs font-medium">
-                  From the organizer
-                  <span className="font-normal opacity-80"> · {announcementTime(announcement.at, state.serverNow)}</span>
-                </p>
-                <p className="mt-0.5 whitespace-pre-wrap text-fg [overflow-wrap:anywhere]">{announcement.text}</p>
-              </div>
-            </Notice>
-          )}
+      {status === 'complete' && (
+        <div className="mx-auto mt-10 max-w-3xl">
+          <Results results={state.results} />
+        </div>
+      )}
 
-          {competing && (status === 'open' || status === 'live' || status === 'paused' || status === 'ended') && (
-            <StartProject status={status} providesConvex={event.providesConvex} />
-          )}
-
+      <div className={cn('mt-16 grid items-start gap-10 border-t border-border pt-10', showLineup && 'lg:grid-cols-[minmax(0,1fr)_19rem]')}>
+        <div className={cn('min-w-0 space-y-10', !showLineup && 'mx-auto w-full max-w-4xl')}>
           <Projects
             projects={state.projects}
             submittedId={me?.submittedProjectId ?? null}
@@ -340,6 +414,7 @@ function EventView({ hackathon, event, clock }: { hackathon: UseHackathon; event
         {showLineup && (
           <aside className="min-w-0">
             <Lineup models={state.models} allowPersonalModels={event.allowPersonalModels} />
+            <ProjectRules event={event} />
           </aside>
         )}
       </div>
@@ -356,7 +431,41 @@ function EventView({ hackathon, event, clock }: { hackathon: UseHackathon; event
 
 /* ---------------------------------- clock --------------------------------- */
 
-function ClockBlock({
+function HeroClock({ clock }: { clock: HackathonClock }) {
+  const paused = clock.status === 'paused';
+  const urgency = clockUrgency(clock);
+  return (
+    <div className="mx-auto mt-8 max-w-md">
+      <p className="text-[13px] font-medium text-muted">{paused ? 'Paused by the organizer' : 'Time left'}</p>
+      <p
+        role="timer"
+        aria-label="Time left"
+        className={cn(
+          'mt-1 font-mono text-5xl font-semibold leading-none tracking-tight tabular-nums sm:text-6xl',
+          urgency === 'danger' ? 'text-danger' : urgency === 'warning' ? 'text-warning' : urgency === 'paused' ? 'text-muted' : 'text-fg',
+        )}
+      >
+        {formatCountdown(clock.remainingMs)}
+      </p>
+      <div aria-hidden="true" className="mt-5 h-1.5 overflow-hidden rounded-full bg-soft">
+        <div
+          className={cn(
+            'h-full origin-left rounded-full motion-safe:transition-transform motion-safe:duration-1000 motion-safe:ease-linear',
+            URGENCY_BAR[urgency],
+          )}
+          style={{ transform: `scaleX(${clock.progress})` }}
+        />
+      </div>
+      <div className="mt-2.5 flex flex-wrap justify-between gap-x-4 gap-y-1 text-xs text-muted">
+        <span>{formatWindow(clock.totalMs / 60_000)} to build</span>
+        <span>{paused ? 'The clock picks up where it stopped.' : clock.endsAt ? `Ends at ${timeOfDay(clock.endsAt)}` : null}</span>
+      </div>
+    </div>
+  );
+}
+
+/** Time's up and judging: what happens now, and the submission. */
+function PhaseCard({
   event,
   clock,
   competing,
@@ -372,55 +481,10 @@ function ClockBlock({
   onSubmit: () => void;
 }) {
   const status = clock.status;
-  const urgency = clockUrgency(clock);
-  const buildWindow = formatWindow(clock.totalMs / 60_000);
-
-  if (status === 'live' || status === 'paused') {
-    return (
-      <Card className="overflow-hidden shadow-xs">
-        <div className="px-5 pb-5 pt-5 sm:px-7 sm:pt-6">
-          <p className="text-[13px] font-medium text-muted">{status === 'paused' ? 'Paused by the organizer' : 'Time left'}</p>
-          <p
-            role="timer"
-            aria-label="Time left"
-            className={cn(
-              'mt-1 font-mono text-5xl font-semibold leading-none tracking-tight tabular-nums sm:text-7xl',
-              urgency === 'danger' ? 'text-danger' : urgency === 'warning' ? 'text-warning' : urgency === 'paused' ? 'text-muted' : 'text-fg',
-            )}
-          >
-            {formatCountdown(clock.remainingMs)}
-          </p>
-          <div aria-hidden="true" className="mt-5 h-1.5 overflow-hidden rounded-full bg-soft">
-            <div
-              className={cn(
-                'h-full origin-left rounded-full motion-safe:transition-transform motion-safe:duration-1000 motion-safe:ease-linear',
-                URGENCY_BAR[urgency],
-              )}
-              style={{ transform: `scaleX(${clock.progress})` }}
-            />
-          </div>
-          <div className="mt-2.5 flex flex-wrap justify-between gap-x-4 gap-y-1 text-xs text-muted">
-            <span>{buildWindow} to build</span>
-            <span>
-              {status === 'paused'
-                ? 'The clock picks up where it stopped.'
-                : clock.endsAt
-                  ? `Ends at ${timeOfDay(clock.endsAt)}`
-                  : null}
-            </span>
-          </div>
-        </div>
-      </Card>
-    );
-  }
-
   let title: string;
   let body: ReactNode;
   let action: ReactNode = null;
-  if (status === 'open') {
-    title = 'The organizer hasn’t started the clock yet';
-    body = `You’ll have ${buildWindow} to build once it starts. This page updates by itself.`;
-  } else if (status === 'ended') {
+  if (status === 'ended') {
     title = 'Time’s up';
     if (!competing) {
       body = 'The build window is over.';
@@ -439,7 +503,7 @@ function ClockBlock({
       body = 'Choose the project you want the judges to see. You can change it until judging starts.';
       action = <Button onClick={onSubmit}>Choose your submission</Button>;
     } else {
-      body = 'You have no hackathon projects to submit. Only projects created during the hackathon can be entered.';
+      body = 'You have no hackathon projects to submit. Only projects started for the hackathon can be entered.';
     }
   } else {
     title = 'The judges are looking at the submissions';
@@ -451,84 +515,40 @@ function ClockBlock({
   }
 
   return (
-    <Card className="px-5 py-5 shadow-xs sm:px-7 sm:py-6">
+    <Card className="mx-auto mt-8 max-w-xl px-5 py-6 shadow-xs sm:px-8">
       <h2 className="text-lg font-semibold tracking-tight text-fg">{title}</h2>
-      <p className="mt-1.5 max-w-xl text-sm leading-relaxed text-muted [overflow-wrap:anywhere]">{body}</p>
-      {action && <div className="mt-4">{action}</div>}
+      <p className="mx-auto mt-1.5 max-w-md text-sm leading-relaxed text-muted [overflow-wrap:anywhere]">{body}</p>
+      {action && <div className="mt-4 flex justify-center">{action}</div>}
     </Card>
   );
 }
 
-/* ----------------------------- start a project ---------------------------- */
-
-function StartProject({ status, providesConvex }: { status: HackathonClock['status']; providesConvex: boolean }) {
-  const [prompt, setPrompt] = useState('');
-  const [starting, setStarting] = useState(false);
-  const promptId = useId();
-  const live = status === 'live';
-  const reason =
-    status === 'open'
-      ? 'You can start a project once the organizer starts the clock.'
-      : status === 'paused'
-        ? 'The clock is paused. You can start a project when it resumes.'
-        : status === 'ended'
-          ? 'Time’s up. New projects no longer count for this hackathon.'
-          : null;
-
-  const start = (e: FormEvent) => {
-    e.preventDefault();
-    const text = prompt.trim();
-    if (!live || !text || starting) return;
-    setStarting(true);
-    // /start creates the project and redirects into the editor.
-    window.location.assign(`/start?prompt=${encodeURIComponent(text)}&platform=sandboxed-web`);
-  };
-
-  // Coming back with the browser's Back button restores the page as it was left.
-  useEffect(() => {
-    const onShow = (e: PageTransitionEvent) => {
-      if (e.persisted) setStarting(false);
-    };
-    window.addEventListener('pageshow', onShow);
-    return () => window.removeEventListener('pageshow', onShow);
-  }, []);
-
+/** What contestants may start, as the organizer set it. */
+function ProjectRules({ event }: { event: HackathonPublic }) {
+  const platforms = event.platforms === 'both' ? 'Web and Swift' : event.platforms === 'web' ? 'Web' : 'Swift';
+  const backend =
+    event.backend === 'off'
+      ? 'No backends: projects are frontend only.'
+      : event.databaseSource === 'hackathon'
+        ? event.backend === 'required'
+          ? 'Every project gets a database from the hackathon.'
+          : 'A database from the hackathon, if you want one.'
+        : event.backend === 'required'
+          ? 'Every project needs a backend: your plan’s or your own Convex.'
+          : 'Your usual backend options.';
   return (
-    <section>
-      <SectionHeader title="Start a project" />
-      <form onSubmit={start} className="mt-3">
-        <label htmlFor={promptId} className="sr-only">
-          What do you want to build?
-        </label>
-        <TextArea
-          id={promptId}
-          value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) e.currentTarget.form?.requestSubmit();
-          }}
-          placeholder="What do you want to build?"
-          rows={3}
-          maxLength={PROMPT_MAX}
-          disabled={!live || starting}
-          className="resize-y"
-        />
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
-          <Hint className="min-w-[min(100%,14rem)] flex-1">
-            {live ? (
-              <>
-                Projects you start now count for this hackathon.
-                {providesConvex && ' Each one gets a database automatically.'}
-              </>
-            ) : (
-              reason
-            )}
-          </Hint>
-          <Button type="submit" disabled={!live || starting || !prompt.trim()}>
-            {starting ? 'Starting…' : 'Start building'}
-          </Button>
+    <section className="mt-8">
+      <SectionHeader title="Projects" />
+      <dl className="mt-3 space-y-2 text-[13px] leading-relaxed">
+        <div className="flex gap-2">
+          <dt className="w-20 shrink-0 text-muted">Platforms</dt>
+          <dd className="min-w-0 text-fg">{platforms}</dd>
         </div>
-      </form>
+        <div className="flex gap-2">
+          <dt className="w-20 shrink-0 text-muted">Backend</dt>
+          <dd className="min-w-0 text-fg">{backend}</dd>
+        </div>
+      </dl>
     </section>
   );
 }
@@ -555,15 +575,15 @@ function Projects({
     <section>
       <SectionHeader
         title="Your projects"
-        description={projects.length > 0 ? 'One of these is your submission. Only projects created during the hackathon can be entered.' : undefined}
+        description={projects.length > 0 ? 'One of these is your submission. Only projects started for the hackathon can be entered.' : undefined}
       />
       {projects.length === 0 ? (
         <Card className="mt-3 border-dashed bg-transparent px-5 py-8 text-center">
           <p className="text-sm font-medium text-fg">No projects yet</p>
           <p className="mx-auto mt-1 max-w-sm text-[13px] leading-relaxed text-muted">
             {waiting
-              ? 'Projects you start after the clock starts show up here.'
-              : 'Projects you start while the clock runs show up here. Only those can be submitted.'}
+              ? 'Projects you start here after the clock starts show up here.'
+              : 'Projects you start from this page while the clock runs show up here. Only those can be submitted.'}
           </p>
         </Card>
       ) : (

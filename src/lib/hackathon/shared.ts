@@ -9,6 +9,39 @@
 import { MODEL_CONFIGS, type EffortLevel, type ModelId, type Provider } from "@/lib/agent/models";
 import type { AgentBackend } from "@/lib/agent/backend-resolution";
 
+/* ------------------------------- new projects ------------------------------ */
+
+export type HackathonPlatforms = "web" | "swift" | "both";
+export type HackathonBackendPolicy = "optional" | "required" | "off";
+
+export const PLATFORMS_LABEL: Record<HackathonPlatforms, string> = { both: "Web and Swift", web: "Web only", swift: "Swift only" };
+export const BACKEND_POLICY_LABEL: Record<HackathonBackendPolicy, string> = {
+  optional: "Contestants choose",
+  required: "Every project",
+  off: "No backends",
+};
+
+interface ProjectRuleSettings {
+  platforms?: HackathonPlatforms;
+  backend?: HackathonBackendPolicy;
+  convexMode?: "byoc" | "hackathon";
+}
+
+export function hackathonPlatformsOf(settings: ProjectRuleSettings): HackathonPlatforms {
+  return settings.platforms === "web" || settings.platforms === "swift" ? settings.platforms : "both";
+}
+
+export function hackathonBackendOf(settings: ProjectRuleSettings): HackathonBackendPolicy {
+  return settings.backend === "required" || settings.backend === "off" ? settings.backend : "optional";
+}
+
+/** Whether a hackathon lets contestants start a project on this platform ('sandboxed-web' and 'web' are Web). */
+export function hackathonAllowsPlatform(platforms: HackathonPlatforms, platform: string): boolean {
+  const kind = platform === "swift" ? "swift" : platform === "sandboxed-web" || platform === "web" ? "web" : null;
+  if (!kind) return false;
+  return platforms === "both" || platforms === kind;
+}
+
 /* --------------------------------- status --------------------------------- */
 
 export const HACKATHON_STATUSES = ["draft", "open", "live", "paused", "ended", "judging", "complete"] as const;
@@ -362,6 +395,12 @@ export interface HackathonPublic {
   submissionsLocked: boolean;
   /** Contestants' new projects get a database without connecting Convex themselves. */
   providesConvex: boolean;
+  /** Which kinds of project contestants can start. */
+  platforms: HackathonPlatforms;
+  /** Whether hackathon projects get a backend: contestants choose, always, or never. */
+  backend: HackathonBackendPolicy;
+  /** Where that backend is created: on the hackathon's Convex account, or the contestant's usual options. */
+  databaseSource: "hackathon" | "own";
   announcement: { id: string; text: string; at: string } | null;
   participantCount: number;
 }

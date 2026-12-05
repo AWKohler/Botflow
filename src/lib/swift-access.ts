@@ -42,8 +42,14 @@ export async function swiftRuntimeForbidden(
  * old acting-user check everywhere sharing isn't in play.
  */
 export async function swiftProjectForbidden(project: {
+  id?: string;
   platform: string;
   userId: string;
 }): Promise<boolean> {
-  return swiftRuntimeForbidden(project.platform, project.userId);
+  if (!(await swiftRuntimeForbidden(project.platform, project.userId))) return false;
+  // A Swift project started for a hackathon that allows Swift runs on the
+  // hackathon, whatever its owner's plan. Looked up only when the plan says no.
+  if (!project.id) return true;
+  const { hackathonGrantsSwift } = await import("@/lib/hackathon/creation");
+  return !(await hackathonGrantsSwift(project.id).catch(() => false));
 }
