@@ -479,7 +479,7 @@ export function LineupTab({ hackathonId, detail, refresh }: AdminTabProps) {
           </Card>
           <p className="mt-2 text-xs leading-relaxed text-muted">
             {settings.allowPersonalModels
-              ? 'Their own plans, keys and credits appear below these (allowed in Settings).'
+              ? 'Models they can run with their own sign-in or API key appear below these (allowed in Settings).'
               : 'Only these. Contestants’ own models are hidden in hackathon projects (change it in Settings).'}
           </p>
         </aside>

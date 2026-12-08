@@ -25,7 +25,12 @@ export interface HackathonModelChoice {
   models: HackathonModelPublic[];
   /** The entry the thread runs now; null when it runs one of the user's own models. */
   selectedId: string | null;
-  /** Only the lineup may be used here: the user's own models are not listed. */
+  /**
+   * Only the lineup may be used here: the user's own models are not listed.
+   * When false, the user's own models are listed after the lineup, but only
+   * those they can actually run with their own sign-in or key (never
+   * Botflow-credit models or ones they have no access to).
+   */
   exclusive: boolean;
   onSelect: (id: string) => void;
 }
@@ -242,6 +247,9 @@ export function ModelSelector({ value, onChange, providerAccess, userTier = 'fre
     return () => document.removeEventListener('keydown', handler);
   }, [open, isPhone]);
 
+  // In a hackathon the picker is the lineup plus the user's own sign-ins and
+  // keys: a model with no credentials of theirs isn't offered at all.
+  const listedModels = hackathon ? MODEL_ORDER.filter((id) => providerAccess[MODEL_CONFIGS[id].provider] === true) : MODEL_ORDER;
   const hackathonOptions = hackathon ? (
     <div role="group" aria-label={`${hackathon.name} models`}>
       <div className="px-2.5 pb-1 pt-1.5 text-[11px] font-medium uppercase tracking-wide text-subtle max-sm:px-3 max-sm:text-xs">
@@ -289,7 +297,7 @@ export function ModelSelector({ value, onChange, providerAccess, userTier = 'fre
           </button>
         );
       })}
-      {!hackathon.exclusive && (
+      {!hackathon.exclusive && listedModels.length > 0 && (
         <div className="mt-1 border-t border-border px-2.5 pb-1 pt-2.5 text-[11px] font-medium uppercase tracking-wide text-subtle max-sm:px-3 max-sm:text-xs">
           Your models
         </div>
@@ -300,7 +308,7 @@ export function ModelSelector({ value, onChange, providerAccess, userTier = 'fre
   const options = (
     <>
       {hackathonOptions}
-      {!hackathon?.exclusive && MODEL_ORDER.map((modelId) => {
+      {!hackathon?.exclusive && listedModels.map((modelId) => {
         const config = MODEL_CONFIGS[modelId];
         const hasAccess = providerAccess[config.provider];
         const isCredentialMissing = hasAccess === false;
@@ -387,7 +395,7 @@ export function ModelSelector({ value, onChange, providerAccess, userTier = 'fre
       {hackathon?.exclusive
         ? 'The organizer picks the models for this hackathon. They cost you nothing, and the list can change while it runs.'
         : hackathon
-          ? 'The hackathon’s models cost you nothing. For your own, rates compare models for the same token use: a 6× model costs six times the credits of a 1× model.'
+          ? 'The hackathon’s models cost you nothing. Your own models run on your sign-in or API key.'
           : 'Rates compare models for the same token use: a 6× model costs six times the credits of a 1× model.'}
     </p>
   );

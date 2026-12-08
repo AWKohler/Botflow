@@ -522,8 +522,8 @@ export function SettingsTab({ hackathonId, detail, live, refresh }: AdminTabProp
               <span className={personal.checked ? undefined : 'font-medium text-fg'}>Off:</span> hackathon projects only run the lineup, so everyone builds
               with the same models.
               <br />
-              <span className={personal.checked ? 'font-medium text-fg' : undefined}>On:</span> their own plans, keys and credits appear in the picker too,
-              next to the lineup.
+              <span className={personal.checked ? 'font-medium text-fg' : undefined}>On:</span> models they can run with their own Claude or ChatGPT sign-in or their own API keys appear in the picker
+              too, next to the lineup. Nothing else does: no Botflow-credit models.
             </>
           }
           control={

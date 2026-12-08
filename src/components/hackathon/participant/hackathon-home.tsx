@@ -648,7 +648,7 @@ function Lineup({ models, allowPersonalModels }: { models: HackathonModelPublic[
       <SectionHeader title="Models" />
       <p className="mt-1 text-[13px] leading-relaxed text-muted">
         {allowPersonalModels
-          ? 'Provided by the hackathon. You can also use your own models in hackathon projects.'
+          ? 'Provided by the hackathon. You can also use models from your own Claude or ChatGPT sign-in or your own API keys.'
           : 'Provided by the hackathon. Hackathon projects use these only; your own models are switched off for them.'}
       </p>
       {models.length === 0 ? (
