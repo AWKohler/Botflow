@@ -166,6 +166,26 @@ With `convexMode = "byoc"` contestants get their usual options (their plan's
 managed backend, or their own Convex account), and a required backend that
 those options can't provide is refused rather than dropped.
 
+## Simulators
+
+Settings → Simulators picks the Macs (rows of the Simulators tab's
+`sim_hosts` registry) that run the hackathon's Swift projects' simulators
+and device builds (`settings.simHosts`). None picked: the usual routing.
+Picked: only those, whatever their scope (beta users only) or serving
+switch, so a Mac can be kept out of service for everyone else and still run
+the event. App Store builds keep the usual rules. Picking a host with the
+`unsecure` runtime needs `acknowledgeUnsecured: true` in the PATCH (the
+panel asks first): contestants' code then builds and runs on that Mac with
+no VM.
+
+`pickSimTarget(userId, { projectId })` asks `hackathonSimHostIds(projectId)`
+(`src/lib/hackathon/creation.ts`, lazily imported), which answers for a
+project started for a hackathon while that hackathon is in force (from the
+start until a week after the results, like the Swift grant). If every picked
+host has been deleted since, the usual routing applies. The device picker
+asks `/api/swift-preview/devices?projectId=` so it offers what those hosts
+have (the iPhone Duo, say).
+
 ## What the admin sees
 
 `adminLive()` builds the board from the database and Redis only: turn records,

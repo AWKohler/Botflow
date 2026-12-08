@@ -19,6 +19,9 @@ vi.hoisted(() => {
 });
 
 const beta = new Set<string>();
+// Project id → the simulator hosts its hackathon picked.
+const hackathonHosts = vi.hoisted(() => new Map<string, string[]>());
+vi.mock('@/lib/hackathon/creation', () => ({ hackathonSimHostIds: async (id: string) => hackathonHosts.get(id) ?? null }));
 vi.mock('@/lib/tier', () => ({ isBetaUser: async (id: string) => beta.has(id) }));
 
 setupTestDb();
@@ -75,6 +78,7 @@ function health(
 
 beforeEach(() => {
   beta.clear();
+  hackathonHosts.clear();
   clearSimHostHealthCache();
 });
 
@@ -267,5 +271,46 @@ describe('devices only some hosts have (the iPhone Duo)', () => {
     );
     expect(await availableSimDevices('u1')).toContain('iPhone-Duo');
     expect((await pickSimTarget('u1', { deviceModel: 'iPhone-Duo' })).hostId).toBe('env');
+  });
+});
+
+describe('hosts a hackathon picked', () => {
+  test('its projects go only to them, beta only or switched off for everyone; other work keeps the usual rules', async () => {
+    const pub = await add('pub', { priority: 10 });
+    const lab = await add('lab', { priority: 50, scope: 'beta', runtime: 'unsecure' });
+    const spare = await add('spare', { priority: 60 }, { serving: false });
+    health('pub');
+    health('lab', { kind: 'bare-metal' });
+    health('spare');
+    hackathonHosts.set('hk-project', [spare.id, lab.id]);
+
+    expect((await pickSimTarget('regular', { projectId: 'hk-project' })).hostId).toBe(lab.id);
+    expect((await pickSimTarget('regular', { projectId: 'own-project' })).hostId).toBe(pub.id);
+    expect((await pickSimTarget('regular')).hostId).toBe(pub.id);
+    // App Store builds never use them.
+    expect((await pickSimTarget('regular', { projectId: 'hk-project', release: true })).hostId).toBe(pub.id);
+
+    clearSimHostHealthCache();
+    health('pub');
+    health('lab', { down: true });
+    health('spare');
+    expect((await pickSimTarget('regular', { projectId: 'hk-project' })).hostId).toBe(spare.id);
+  });
+
+  test('picked hosts that have since been deleted: the usual rules', async () => {
+    const pub = await add('pub');
+    health('pub');
+    hackathonHosts.set('hk-project', ['00000000-0000-4000-8000-000000000009']);
+    expect((await pickSimTarget('regular', { projectId: 'hk-project' })).hostId).toBe(pub.id);
+  });
+
+  test("the devices offered in a hackathon project are its hosts'", async () => {
+    await add('pub', { priority: 10 });
+    const lab = await add('lab', { priority: 50, scope: 'beta', runtime: 'unsecure' });
+    health('pub');
+    health('lab', { deviceModels: ['iPhone-16-Pro', 'iPad-Pro', 'iPhone-Duo'] });
+    hackathonHosts.set('hk-project', [lab.id]);
+    expect(await availableSimDevices('regular')).not.toContain('iPhone-Duo');
+    expect(await availableSimDevices('regular', 'hk-project')).toContain('iPhone-Duo');
   });
 });

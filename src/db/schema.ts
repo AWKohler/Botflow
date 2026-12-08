@@ -1166,6 +1166,12 @@ export interface HackathonSettings {
   platforms?: 'web' | 'swift' | 'both';
   /** 'optional' (unset): contestants choose; 'required': every project gets one; 'off': frontend only. */
   backend?: 'optional' | 'required' | 'off';
+  /**
+   * sim_hosts.id of the Macs that run this hackathon's Swift projects'
+   * simulators and device builds, whatever their scope (beta only) or whether
+   * they're in service for everyone. Unset or empty: the usual hosts.
+   */
+  simHosts?: string[];
   /** Real-money caps in USD (usage covered by a Claude/ChatGPT plan doesn't count). */
   totalBudgetUsd?: number | null;
   perUserBudgetUsd?: number | null;

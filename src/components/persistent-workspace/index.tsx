@@ -960,6 +960,7 @@ export function PersistentWorkspace({
             {platform === "swift" ? (
               previewStopped ? (
                 <StoppedPreviewPlaceholder
+                  projectId={projectId}
                   onPlay={() => setPreviewStopped(false)}
                   screenshots={{
                     iphone: project?.swiftScreenshotIphoneUrl ?? null,
@@ -1058,16 +1059,18 @@ export function PersistentWorkspace({
  * preview on start), so the preview always comes up on the last-used device.
  */
 function StoppedPreviewPlaceholder({
+  projectId,
   onPlay,
   screenshots,
 }: {
+  projectId: string;
   onPlay: () => void;
   /** Last-seen simulator screenshots per device family. When present for the
    *  picked device, rendered blurred inside the bezel (instead of the black
    *  switched-off screen) to make Play feel like "resume". */
   screenshots?: { iphone?: string | null; ipad?: string | null };
 }) {
-  const { devices: listed, ready } = usePreviewDevices();
+  const { devices: listed, ready } = usePreviewDevices(projectId);
   const [picked, setDevice] = useState<PreviewDeviceModel>(loadDevicePref);
   // Until the list is in, the device last used is taken at its word (so a Duo
   // user sees the Duo at once, not an iPhone that then changes). Once it is:

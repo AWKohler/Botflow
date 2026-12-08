@@ -48,7 +48,7 @@ export async function POST(
   try {
     await materializeSwiftBuildConfig(projectId);
     const tarball = await tarSandboxProject(projectId, { excludeConvex: true });
-    const target = await pickSimTarget(userId);
+    const target = await pickSimTarget(userId, { projectId });
     const build = await createDeviceBuild(tarball, {}, target);
     await rememberSimRoute("device-build", build.buildId, target);
     await recordSwiftDeviceBuild(build.buildId, userId, projectId);

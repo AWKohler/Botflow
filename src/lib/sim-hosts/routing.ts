@@ -8,6 +8,11 @@
 // health check, the first candidate is tried anyway rather than failing on
 // the health probe alone.
 //
+// A hackathon can pick its own hosts (Settings in /hackathon-admin): its
+// Swift projects' simulators and device builds then go only to those, beta
+// only or not, in service for everyone or not. App Store builds keep the
+// usual rules.
+//
 // Follow-up calls (rebuild, release, build status, IPA download) must reach
 // the controller that holds the session or build, so each placement is
 // remembered in Redis; on a miss (expired, or created before this existed),
@@ -51,6 +56,8 @@ export interface SimTargetNeeds {
    * session goes to one of those or not at all.
    */
   deviceModel?: SimDeviceModel;
+  /** The project the work is for: a hackathon project may have hosts of its own. */
+  projectId?: string;
 }
 
 const DEVICE_NAMES: Record<SimDeviceModel, string> = {
@@ -72,12 +79,31 @@ async function loadRows(): Promise<SimHostRow[] | null> {
   }
 }
 
+/** The hosts a hackathon picked for this project's work, or null for the usual ones. */
+async function hackathonHostIds(projectId: string | undefined): Promise<string[] | null> {
+  if (!projectId) return null;
+  try {
+    // Lazy: keeps the hackathon modules out of every simulator route's graph.
+    const { hackathonSimHostIds } = await import("@/lib/hackathon/creation");
+    return await hackathonSimHostIds(projectId);
+  } catch (error) {
+    console.warn("[sim-hosts] could not read the project's hackathon hosts:", error instanceof Error ? error.message : error);
+    return null;
+  }
+}
+
 /** The hosts a user may be placed on, in preference order (before health). */
 export async function eligibleSimHosts(
   rows: SimHostRow[],
   userId: string,
-  opts: { release?: boolean } = {},
+  opts: { release?: boolean; hostIds?: string[] | null } = {},
 ): Promise<SimHostRow[]> {
+  // Hosts a hackathon picked serve its projects whatever their scope or
+  // serving switch. If they've all been deleted since, the usual rules apply.
+  if (opts.hostIds?.length && !opts.release) {
+    const picked = rows.filter((r) => opts.hostIds!.includes(r.id));
+    if (picked.length > 0) return picked.sort(byPreference);
+  }
   // Release (App Store) builds stay off beta-only hosts, which are where
   // unsecured and pre-release (beta macOS / Xcode) Macs are kept.
   const serving = rows.filter((r) => r.serving && !(opts.release && r.scope === "beta"));
@@ -85,7 +111,11 @@ export async function eligibleSimHosts(
   const beta = needsBeta ? await isBetaUser(userId).catch(() => false) : false;
   return serving
     .filter((r) => r.scope !== "beta" || beta)
-    .sort((a, b) => a.priority - b.priority || runtimeRank(a) - runtimeRank(b));
+    .sort(byPreference);
+}
+
+function byPreference(a: SimHostRow, b: SimHostRow): number {
+  return a.priority - b.priority || runtimeRank(a) - runtimeRank(b);
 }
 
 // At equal priority the more isolated runtime is preferred.
@@ -112,7 +142,8 @@ export async function pickSimTarget(userId: string, opts: SimTargetNeeds = {}): 
     return envSimTarget();
   }
 
-  const candidates = await eligibleSimHosts(rows, userId, opts);
+  const hostIds = opts.release ? null : await hackathonHostIds(opts.projectId);
+  const candidates = await eligibleSimHosts(rows, userId, { release: opts.release, hostIds });
   if (candidates.length === 0) throw new NoSimHostError();
 
   const probed = await Promise.all(
@@ -137,10 +168,11 @@ function envControllerUrl(): string {
 
 /**
  * The devices a user can start a simulator on right now: the iPhone and the
- * iPad always, plus whatever else a host that may serve them says it has.
+ * iPad always, plus whatever else a host that may serve them (in this
+ * project, when given) says it has.
  * Never throws; when in doubt it is the base two.
  */
-export async function availableSimDevices(userId: string): Promise<SimDeviceModel[]> {
+export async function availableSimDevices(userId: string, projectId?: string): Promise<SimDeviceModel[]> {
   const base = [...BASE_SIM_DEVICE_MODELS];
   try {
     const rows = await loadRows();
@@ -149,7 +181,11 @@ export async function availableSimDevices(userId: string): Promise<SimDeviceMode
         ? envControllerUrl()
           ? [await probeSimHostHealth({ controllerUrl: envControllerUrl(), agentHostId: null })]
           : []
-        : await Promise.all((await eligibleSimHosts(rows, userId)).map((row) => probeSimHostHealth(row)));
+        : await Promise.all(
+            (await eligibleSimHosts(rows, userId, { hostIds: await hackathonHostIds(projectId) })).map((row) =>
+              probeSimHostHealth(row),
+            ),
+          );
     const extra = ALL_SIM_DEVICE_MODELS.filter(
       (model) =>
         !base.includes(model) &&

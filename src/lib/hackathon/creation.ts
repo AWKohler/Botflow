@@ -89,19 +89,39 @@ export async function hackathonCreation(input: {
 }
 
 /**
+ * The hackathon a project was started for, while it still shapes the
+ * project: from the start until a week after the results (as long as the
+ * contestants' Hackathon tab shows it).
+ */
+async function hackathonInForce(projectId: string, now: number): Promise<HackathonRuntime | null> {
+  const hackathonId = await hackathonIdForProject(projectId);
+  if (!hackathonId) return null;
+  const hackathon = await getHackathon(hackathonId);
+  if (!hackathon) return null;
+  const status = effectiveStatus(hackathon, now);
+  if (status === "draft") return null;
+  if (status === "complete" && now - (hackathon.endsAt ?? hackathon.createdAt) > RESULTS_VISIBLE_MS) return null;
+  return hackathon;
+}
+
+/**
  * Whether a hackathon lets this project use Swift although its owner's plan
  * doesn't include it: a Swift project started for a hackathon (which could
- * only happen while it allowed Swift), until a week after the results (as
- * long as the contestants' Hackathon tab shows it). Changing the hackathon's
- * platforms later doesn't take Swift away from projects already started.
+ * only happen while it allowed Swift), while the hackathon is in force.
+ * Changing the hackathon's platforms later doesn't take Swift away from
+ * projects already started.
  */
 export async function hackathonGrantsSwift(projectId: string, now = Date.now()): Promise<boolean> {
-  const hackathonId = await hackathonIdForProject(projectId);
-  if (!hackathonId) return false;
-  const hackathon = await getHackathon(hackathonId);
-  if (!hackathon) return false;
-  const status = effectiveStatus(hackathon, now);
-  if (status === "draft") return false;
-  if (status === "complete") return now - (hackathon.endsAt ?? hackathon.createdAt) <= RESULTS_VISIBLE_MS;
-  return true;
+  return (await hackathonInForce(projectId, now)) !== null;
+}
+
+/**
+ * The simulator hosts the admin picked for this project's hackathon
+ * (sim_hosts ids), or null when the usual hosts apply: not a hackathon
+ * project, the hackathon no longer in force, or none picked.
+ */
+export async function hackathonSimHostIds(projectId: string, now = Date.now()): Promise<string[] | null> {
+  const hackathon = await hackathonInForce(projectId, now);
+  const ids = hackathon?.settings.simHosts;
+  return ids && ids.length > 0 ? ids : null;
 }

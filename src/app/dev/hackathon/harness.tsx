@@ -25,6 +25,7 @@ import {
   demoJudging,
   demoLive,
   demoParticipant,
+  demoSimHosts,
   type DemoState,
 } from './fixtures';
 
@@ -140,7 +141,13 @@ function install(state: DemoState): () => void {
     const [, section, sub] = rest;
     if (!section) {
       if (method === 'PATCH') {
-        const { settings, ...top } = body as { settings?: Record<string, unknown> };
+        const { settings, acknowledgeUnsecured, ...top } = body as { settings?: Record<string, unknown>; acknowledgeUnsecured?: boolean };
+        const picked = Array.isArray(settings?.simHosts) ? (settings.simHosts as string[]) : [];
+        const before = state.hackathon.settings.simHosts ?? [];
+        const unsecured = demoSimHosts.filter((h) => h.runtime === 'unsecure').map((h) => h.id);
+        if (picked.some((id) => unsecured.includes(id) && !before.includes(id)) && !acknowledgeUnsecured) {
+          return json({ error: 'That host runs contestants’ code outside a VM. Confirm the unsecured runtime warning to use it.' }, 409);
+        }
         Object.assign(state.hackathon, top);
         if (settings) state.hackathon.settings = { ...state.hackathon.settings, ...settings };
         return json({ ok: true });

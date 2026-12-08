@@ -6,6 +6,7 @@
  */
 import type {
   AdminDetailResponse,
+  AdminSimHostOption,
   AdminHackathon,
   AdminJudgingResponse,
   AdminLiveResponse,
@@ -311,8 +312,15 @@ export function demoDetail(state: DemoState, origin: string, now = Date.now()): 
       { id: 'grok-4.7', displayName: 'Grok 4.7', provider: 'xai', apiModelId: 'grok-4.7', contextTokens: 500_000, supportsImages: true, priceInput: 2, priceCachedInput: 0.5, priceOutput: 6, keyConfigured: true },
     ],
     origin,
+    simHosts: demoSimHosts,
   };
 }
+
+export const demoSimHosts: AdminSimHostOption[] = [
+  { id: '0b6f1c2e-1d0a-4c8e-9a51-6f0c1e2d3a01', name: 'MacBook Air', runtime: 'build-isolated', scope: 'all', serving: true, macosVersion: '26.2', chip: 'M4' },
+  { id: '0b6f1c2e-1d0a-4c8e-9a51-6f0c1e2d3a02', name: 'MacBook Pro', runtime: 'unsecure', scope: 'beta', serving: true, macosVersion: '27.0.1', chip: 'M5 Pro' },
+  { id: '0b6f1c2e-1d0a-4c8e-9a51-6f0c1e2d3a03', name: 'Studio (spare)', runtime: 'isolated', scope: 'all', serving: false, macosVersion: '27.0', chip: 'M4 Max' },
+];
 
 export function demoJudging(state: DemoState, origin: string, now = Date.now()): AdminJudgingResponse {
   const people = participants(state, now, origin).filter((p) => p.status === 'active');

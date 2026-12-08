@@ -12,6 +12,7 @@ import {
   hackathonParticipants,
   hackathonScores,
   hackathons,
+  simHosts,
   type HackathonAward,
   type HackathonSettings,
 } from "@/db/schema";
@@ -106,12 +107,15 @@ const patchSchema = z
     durationMinutes: z.number().int().min(5).max(7 * 24 * 60),
     joinsOpen: z.boolean(),
     maxParticipants: z.number().int().min(1).max(10_000).nullable(),
+    /** The admin confirmed contestants' code may run on an unsecured simulator host. */
+    acknowledgeUnsecured: z.boolean(),
     settings: z
       .object({
         allowPersonalModels: z.boolean(),
         convexMode: z.enum(["byoc", "hackathon"]),
         platforms: z.enum(["web", "swift", "both"]),
         backend: z.enum(["optional", "required", "off"]),
+        simHosts: z.array(z.string().uuid()).max(20),
         totalBudgetUsd: usd,
         perUserBudgetUsd: usd,
         criteria: z.array(criterionSchema).min(1).max(8),
@@ -151,6 +155,20 @@ export async function updateHackathon(id: string, raw: unknown): Promise<ActionR
         .where(and(eq(hackathonModels.id, patch.settings.defaultModelId), eq(hackathonModels.hackathonId, id)))
         .limit(1);
       if (!model) return fail(400, "That model isn't in this hackathon's lineup.");
+    }
+    if (patch.settings.simHosts) {
+      const ids = [...new Set(patch.settings.simHosts.map((h) => h.toLowerCase()))];
+      const rows = ids.length
+        ? await getDb().select({ id: simHosts.id, runtime: simHosts.runtime }).from(simHosts).where(inArray(simHosts.id, ids))
+        : [];
+      if (rows.length !== ids.length) return fail(400, "One of those simulator hosts no longer exists. Reload and try again.");
+      // Unsecured hosts compile and run contestants' code on the Mac itself.
+      const before = new Set(current.settings.simHosts ?? []);
+      const addsUnsecured = rows.some((r) => r.runtime === "unsecure" && !before.has(r.id));
+      if (addsUnsecured && !patch.acknowledgeUnsecured) {
+        return fail(409, "That host runs contestants' code outside a VM. Confirm the unsecured runtime warning to use it.");
+      }
+      settings = { ...settings, simHosts: ids };
     }
   }
   await getDb()

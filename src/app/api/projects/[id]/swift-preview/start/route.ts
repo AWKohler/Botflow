@@ -88,7 +88,7 @@ export async function POST(
     // The admin panel's simulator host registry decides which Mac serves
     // this user (src/lib/sim-hosts/routing.ts): one that has the device asked
     // for, which for the iPhone Duo is not every host.
-    target = await pickSimTarget(userId, { deviceModel });
+    target = await pickSimTarget(userId, { deviceModel, projectId });
     const session = await createSession({ awaitBuild: true, deviceModel, orientation }, target);
     sessionId = session.sessionId;
     await rememberSimRoute("session", sessionId, target);

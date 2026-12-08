@@ -154,7 +154,7 @@ export function SwiftSimulatorPreview(props: SwiftSimulatorPreviewProps) {
   // simulator host that has it serves them; the answer arrives separately (it
   // asks the hosts) and nothing here waits on it — except a user whose last
   // device was the Duo, who needs it to know what to start.
-  const { devices, ready: devicesReady } = usePreviewDevices();
+  const { devices, ready: devicesReady } = usePreviewDevices(props.projectId);
   const [error, setError] = useState<string | null>(null);
   const [localReady, setLocalReady] = useState(localSetupConfirmed);
   const [retry, setRetry] = useState(0);

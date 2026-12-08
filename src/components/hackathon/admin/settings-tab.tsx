@@ -3,8 +3,8 @@
 /**
  * The Settings tab: what contestants read, the length of the build window,
  * who may join, which models they may use, budgets, what new projects may
- * be (platforms, backends), the Convex account for their databases, and
- * deleting the hackathon.
+ * be (platforms, backends), the Convex account for their databases, the
+ * Macs that run their simulators, and deleting the hackathon.
  */
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
@@ -44,6 +44,7 @@ import {
   useInstantToggle,
   type ChoiceOption,
 } from './lineup-parts';
+import { SimHostsPanel } from './sim-hosts-panel';
 
 const MIN_MINUTES = 5;
 const MAX_MINUTES = 7 * 24 * 60;
@@ -709,6 +710,17 @@ export function SettingsTab({ hackathonId, detail, live, refresh }: AdminTabProp
           )}
         </div>
       </Panel>
+
+      <SimHostsPanel
+        hosts={detail.simHosts ?? []}
+        picked={settings.simHosts ?? []}
+        swiftAllowed={swiftOnDeployment && platforms.value !== 'web'}
+        save={async (simHosts, acknowledgeUnsecured) => {
+          await patch({ settings: { simHosts }, ...(acknowledgeUnsecured ? { acknowledgeUnsecured: true } : {}) });
+          await refresh();
+        }}
+        onError={notSaved}
+      />
 
       <Panel tone="danger" title="Danger zone">
         <SettingRow

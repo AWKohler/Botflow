@@ -15,7 +15,10 @@ import { currentTestDb, setupTestDb } from '@/test/db';
 import { addModel, control, draftHackathon, joinAs, openHackathon, startedHackathon } from '@/test/hackathon';
 import { server } from '@/test/network';
 import { callRoute, readJson } from '@/test/route';
+import { createSimHost } from '@/lib/sim-hosts/store';
+import type { SimHostInput } from '@/lib/sim-hosts/model';
 import { convexOAuthTokenForProject } from './convex';
+import { hackathonSimHostIds } from './creation';
 import { hackathonPrincipal } from './turn';
 
 vi.hoisted(() => {
@@ -210,6 +213,57 @@ describe('/start for a hackathon', () => {
     const res = await callRoute(POST, { method: 'POST', path: '/api/projects', body: { name: 'Side thing', platform: 'sandboxed-web', backendType: 'none' } });
     expect(res.status).toBe(201);
     expect(await db().select().from(hackathonProjects)).toEqual([]);
+  });
+});
+
+describe("the hackathon's simulator hosts", () => {
+  const host = (name: string, over: Partial<SimHostInput> = {}) =>
+    createSimHost(
+      {
+        name,
+        controllerUrl: `https://${name}.test`,
+        streamUrl: null,
+        agentHostId: null,
+        runtime: 'build-isolated',
+        macosVersion: '26',
+        hardwareModel: null,
+        chip: null,
+        ramGb: null,
+        vmCapUnlocked: false,
+        maxSessions: 2,
+        scope: 'all',
+        priority: 10,
+        notes: null,
+        ...over,
+      },
+      { serving: true, platformToken: null },
+    );
+
+  test('picked by the admin, an unsecured one only once confirmed, and used for its projects only', async () => {
+    const h = await startedHackathon();
+    const pub = await host('pub');
+    const lab = await host('lab', { runtime: 'unsecure', scope: 'beta' });
+    const { updateHackathon } = await import('./admin-actions');
+
+    expect(await updateHackathon(h.id, { settings: { simHosts: [lab.id] } })).toMatchObject({ ok: false, status: 409 });
+    expect(await updateHackathon(h.id, { settings: { simHosts: ['00000000-0000-4000-8000-000000000009'] } })).toMatchObject({ ok: false, status: 400 });
+    expect(await updateHackathon(h.id, { settings: { simHosts: [lab.id] }, acknowledgeUnsecured: true })).toMatchObject({ ok: true });
+    // Already confirmed: adding a secured host alongside it asks nothing more.
+    expect(await updateHackathon(h.id, { settings: { simHosts: [lab.id, pub.id] } })).toMatchObject({ ok: true });
+
+    await joinAs(h, 'u1');
+    await signInAs('u1');
+    await start({ hackathon: h.id, backendType: 'none' });
+    await start({ backendType: 'none' }); // a personal project, mid-event
+    const rows = await db().select().from(projects);
+    const tagged = (await db().select().from(hackathonProjects))[0].projectId;
+    const personal = rows.find((p) => p.id !== tagged)!;
+    expect(await hackathonSimHostIds(tagged)).toEqual([lab.id, pub.id]);
+    expect(await hackathonSimHostIds(personal.id)).toBeNull();
+
+    // None picked: the usual hosts.
+    await updateHackathon(h.id, { settings: { simHosts: [] } });
+    expect(await hackathonSimHostIds(tagged)).toBeNull();
   });
 });
 

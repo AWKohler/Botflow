@@ -5,6 +5,7 @@
 import type { HackathonAnnouncement, HackathonAward, HackathonSettings } from "@/db/schema";
 import type { EffortLevel, Provider } from "@/lib/agent/models";
 import type { AgentBackend } from "@/lib/agent/backend-resolution";
+import type { SimHostRuntime, SimHostScope } from "@/lib/sim-hosts/model";
 import type { HackathonFunding, HackathonSource, HackathonStatus } from "./shared";
 
 export interface AdminHackathon {
@@ -95,6 +96,20 @@ export interface AdminDetailResponse {
   botflowModels: BotflowModelOption[];
   /** The origin contestants' sandboxes call back to (shown in relay setup). */
   origin: string;
+  /** Every registered simulator host, for picking the hackathon's own. */
+  simHosts: AdminSimHostOption[];
+}
+
+/** A simulator host as the hackathon's Settings tab lists it. */
+export interface AdminSimHostOption {
+  id: string;
+  name: string;
+  runtime: SimHostRuntime;
+  scope: SimHostScope;
+  /** In service for everyone (the Simulators tab's switch). */
+  serving: boolean;
+  macosVersion: string;
+  chip: string | null;
 }
 
 export interface AdminUsage {

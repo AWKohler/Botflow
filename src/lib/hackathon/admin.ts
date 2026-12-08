@@ -32,6 +32,8 @@ import { MODEL_PRICING } from "@/lib/credits";
 import { isTurnLive, type ClaudeCodeTurnRecord } from "@/lib/agent/claude-code/turn-registry";
 import { devServerStateKey, type DevServerState } from "@/lib/workspace-control";
 import { resolveConvexTeamSlug } from "@/lib/convex-user-provision";
+import { listSimHostRows } from "@/lib/sim-hosts/store";
+import type { SimHostRuntime, SimHostScope } from "@/lib/sim-hosts/model";
 import { effectiveStatus, fundingForSource } from "./shared";
 import { getModels, toHackathonRuntime, toModelRuntime, type HackathonRuntime, type ModelRuntime } from "./store";
 import { usageBuckets, usageReport, ZERO_USAGE, type UsageTotals } from "./spend";
@@ -215,7 +217,12 @@ async function loadModels(hackathonId: string): Promise<ModelRuntime[]> {
 export async function adminDetail(id: string, origin: string): Promise<AdminDetailResponse | null> {
   const hackathon = await loadHackathon(id);
   if (!hackathon) return null;
-  const [models, connections, report] = await Promise.all([loadModels(id), adminConnections(id), usageReport(id)]);
+  const [models, connections, report, hosts] = await Promise.all([
+    loadModels(id),
+    adminConnections(id),
+    usageReport(id),
+    listSimHostRows().catch(() => []),
+  ]);
   return {
     serverNow: Date.now(),
     hackathon: toAdminHackathon(hackathon),
@@ -223,6 +230,15 @@ export async function adminDetail(id: string, origin: string): Promise<AdminDeta
     connections,
     botflowModels: botflowModelOptions(),
     origin,
+    simHosts: hosts.map((h) => ({
+      id: h.id,
+      name: h.name,
+      runtime: h.runtime as SimHostRuntime,
+      scope: h.scope as SimHostScope,
+      serving: h.serving,
+      macosVersion: h.macosVersion,
+      chip: h.chip,
+    })),
   };
 }
 
