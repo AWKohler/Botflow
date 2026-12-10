@@ -713,6 +713,7 @@ export function SettingsTab({ hackathonId, detail, live, refresh }: AdminTabProp
 
       <SimHostsPanel
         hosts={detail.simHosts ?? []}
+        linkToHosts={detail.viewerIsOwner}
         picked={settings.simHosts ?? []}
         swiftAllowed={swiftOnDeployment && platforms.value !== 'web'}
         save={async (simHosts, acknowledgeUnsecured) => {

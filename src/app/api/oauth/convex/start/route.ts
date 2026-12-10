@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { auth } from '@/lib/auth/server';
 import { enforce, identifierFor } from '@/lib/rate-limit';
 import { signConvexOAuthState } from '@/lib/convex-oauth-state';
-import { isPanelAdmin } from '@/lib/panel/auth';
+import { isHackathonAdmin } from '@/lib/panel/auth';
 import { isUuid } from '@/lib/hackathon/shared';
 
 export const dynamic = 'force-dynamic';
@@ -29,7 +29,7 @@ export async function GET(req: NextRequest) {
   // ?hackathon=<id>: the admin is connecting a hackathon's Convex account
   // (stored on the hackathon by the callback, never on their own account).
   const hackathonId = searchParams.get('hackathon');
-  if (hackathonId && (!isUuid(hackathonId) || !isPanelAdmin(userId))) {
+  if (hackathonId && (!isUuid(hackathonId) || !isHackathonAdmin(userId))) {
     return NextResponse.json({ error: 'Not found' }, { status: 404 });
   }
   const state = signConvexOAuthState({ userId, returnTo, ts: Date.now(), ...(hackathonId ? { hackathonId } : {}) });

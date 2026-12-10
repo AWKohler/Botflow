@@ -3,7 +3,7 @@ import { auth } from '@/lib/auth/server';
 import { setUserCredentials } from '@/lib/user-credentials';
 import { enforce, identifierFor } from '@/lib/rate-limit';
 import { verifyConvexOAuthState } from '@/lib/convex-oauth-state';
-import { isPanelAdmin } from '@/lib/panel/auth';
+import { isHackathonAdmin } from '@/lib/panel/auth';
 import { hackathonPrincipal } from '@/lib/hackathon/turn';
 import { getHackathonRow, touchHackathon } from '@/lib/hackathon/store';
 
@@ -58,7 +58,7 @@ export async function GET(req: NextRequest) {
   // A hackathon's Convex account: only the admin may connect one, and only to
   // a hackathon that exists.
   const hackathonId = decoded.hackathonId ?? null;
-  if (hackathonId && (!isPanelAdmin(userId) || !(await getHackathonRow(hackathonId)))) {
+  if (hackathonId && (!isHackathonAdmin(userId) || !(await getHackathonRow(hackathonId)))) {
     return back('convex_error', 'invalid_state');
   }
 

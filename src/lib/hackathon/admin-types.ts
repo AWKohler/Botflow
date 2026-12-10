@@ -96,6 +96,8 @@ export interface AdminDetailResponse {
   botflowModels: BotflowModelOption[];
   /** The origin contestants' sandboxes call back to (shown in relay setup). */
   origin: string;
+  /** A site owner (has the admin panel), not only a hackathon admin. */
+  viewerIsOwner: boolean;
   /** Every registered simulator host, for picking the hackathon's own. */
   simHosts: AdminSimHostOption[];
 }

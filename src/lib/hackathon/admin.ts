@@ -23,8 +23,8 @@ import {
 } from "@/db/schema";
 import { redis } from "@/lib/redis";
 import { requireSameOrigin } from "@/lib/auth/policy";
-import { requirePanelAdmin } from "@/lib/panel/auth";
-import { identityClient } from "@/lib/auth/server";
+import { isHackathonAdmin, isPanelAdmin } from "@/lib/panel/auth";
+import { auth, identityClient } from "@/lib/auth/server";
 import { getUserCredentials } from "@/lib/user-credentials";
 import { MODEL_CONFIGS, type ModelId } from "@/lib/agent/models";
 import { LLM_PROXY_PROVIDERS } from "@/lib/agent/llm-proxy/providers";
@@ -58,19 +58,20 @@ import type {
 /* ---------------------------------- guard ---------------------------------- */
 
 /**
- * Gate for every /api/hackathon-admin route: the platform admin only. 404 for
+ * Gate for every /api/hackathon-admin route: site owners and hackathon admins
+ * (src/lib/auth/policy.ts), never while signed in as someone else. 404 for
  * anyone else (the admin area isn't advertised); 403 for a cross-site write.
  */
 export async function requireHackathonAdmin(
   request: Request,
   opts: { write: boolean },
-): Promise<{ adminId: string } | NextResponse> {
+): Promise<{ adminId: string; owner: boolean } | NextResponse> {
   if (opts.write && !requireSameOrigin(request)) {
     return NextResponse.json({ error: "Invalid origin" }, { status: 403 });
   }
-  const adminId = await requirePanelAdmin();
-  if (!adminId) return NextResponse.json({ error: "Not found" }, { status: 404 });
-  return { adminId };
+  const { userId, actor } = await auth();
+  if (!userId || actor || !isHackathonAdmin(userId)) return NextResponse.json({ error: "Not found" }, { status: 404 });
+  return { adminId: userId, owner: isPanelAdmin(userId) };
 }
 
 /* -------------------------------- serializers ------------------------------ */
@@ -214,7 +215,7 @@ async function loadModels(hackathonId: string): Promise<ModelRuntime[]> {
   return rows.map(toModelRuntime);
 }
 
-export async function adminDetail(id: string, origin: string): Promise<AdminDetailResponse | null> {
+export async function adminDetail(id: string, origin: string, viewerIsOwner = false): Promise<AdminDetailResponse | null> {
   const hackathon = await loadHackathon(id);
   if (!hackathon) return null;
   const [models, connections, report, hosts] = await Promise.all([
@@ -230,6 +231,7 @@ export async function adminDetail(id: string, origin: string): Promise<AdminDeta
     connections,
     botflowModels: botflowModelOptions(),
     origin,
+    viewerIsOwner,
     simHosts: hosts.map((h) => ({
       id: h.id,
       name: h.name,

@@ -34,6 +34,8 @@ import * as adminModels from '@/app/api/hackathon-admin/hackathons/[id]/models/r
 import * as adminModel from '@/app/api/hackathon-admin/hackathons/[id]/models/[modelId]/route';
 import * as adminParticipant from '@/app/api/hackathon-admin/hackathons/[id]/participants/[participantId]/route';
 import * as adminJudging from '@/app/api/hackathon-admin/hackathons/[id]/judging/route';
+import { GET as panelSimHosts } from '@/app/api/panel/sim-hosts/route';
+import type { AdminDetailResponse } from './admin-types';
 import { updateHackathon, updateModel, updateParticipant } from './admin-actions';
 import { adminLive as loadLive } from './admin';
 import type { HackathonStateResponse } from './shared';
@@ -44,6 +46,7 @@ import { hackathonPrincipal, resolveHackathonTurn } from './turn';
 
 vi.hoisted(() => {
   process.env.PANEL_ADMIN_USER_IDS = 'admin_1';
+  process.env.HACKATHON_ADMIN_USER_IDS = 'hk_admin';
   process.env.SESSION_COOKIE_SECRET ??= 'test-session-cookie-secret-at-least-32-chars';
   process.env.OPENAI_API_KEY = 'sk-openai-PLATFORM-SECRET';
   process.env.ANTHROPIC_API_KEY = 'sk-ant-PLATFORM-SECRET';
@@ -89,6 +92,22 @@ describe('the admin API is the platform admin\'s only', () => {
     const res = await callRoute(adminControl.POST, { method: 'POST', path: '/x', params: { id: h.id }, body: { action: 'start' } });
     expect(res.status).toBe(403);
     expect((await getHackathon(h.id))?.status).toBe('draft');
+  });
+
+  test('a hackathon admin runs hackathons but has no admin panel; owners are hackathon admins too', async () => {
+    const h = await draftHackathon();
+    await signInAs('hk_admin');
+    expect((await callRoute(adminList.GET, { path: '/api/hackathon-admin/hackathons' })).status).toBe(200);
+    const mine = await callRoute(adminOne.GET, { path: '/x', params: { id: h.id } });
+    expect(mine.status).toBe(200);
+    expect((await readJson<AdminDetailResponse>(mine)).viewerIsOwner).toBe(false);
+    const write = await callRoute(adminControl.POST, { method: 'POST', path: '/x', params: { id: h.id }, headers: ORIGIN, body: { action: 'open' } });
+    expect(write.status).toBe(200);
+    expect((await callRoute(panelSimHosts, { path: '/api/panel/sim-hosts' })).status).toBe(404);
+
+    await signInAs('admin_1');
+    const owner = await callRoute(adminOne.GET, { path: '/x', params: { id: h.id } });
+    expect((await readJson<AdminDetailResponse>(owner)).viewerIsOwner).toBe(true);
   });
 
   test('ids that are not ids are a 404, not a query', async () => {

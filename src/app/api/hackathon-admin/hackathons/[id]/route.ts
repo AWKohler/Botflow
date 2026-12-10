@@ -19,7 +19,7 @@ export async function GET(request: Request, { params }: Params) {
   if (admin instanceof NextResponse) return admin;
   const { id } = await params;
   if (!validIds(id)) return notFound();
-  const detail = await adminDetail(id, new URL(request.url).origin);
+  const detail = await adminDetail(id, new URL(request.url).origin, admin.owner);
   return detail ? NextResponse.json(detail, NO_STORE) : notFound();
 }
 

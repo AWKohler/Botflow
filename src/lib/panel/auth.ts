@@ -14,10 +14,15 @@
 
 import { auth } from '@/lib/auth/server';
 
-import { ownerIds } from '@/lib/auth/policy';
+import { hackathonAdminIds, ownerIds } from '@/lib/auth/policy';
 
 export function isPanelAdmin(userId: string): boolean {
   return ownerIds().includes(userId);
+}
+
+/** May run hackathons (/hackathon-admin): site owners plus the hackathon admin list. */
+export function isHackathonAdmin(userId: string): boolean {
+  return hackathonAdminIds().includes(userId);
 }
 
 /**

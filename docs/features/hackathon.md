@@ -12,9 +12,16 @@ actions), `src/app/api/hackathon/**` (contestants), `src/app/api/hackathon-admin
 
 ## Who is the admin
 
-The same single operator as `/panel`: `isPanelAdmin` (`PANEL_ADMIN_USER_IDS`,
-else the built-in ids). Every `/api/hackathon-admin` route answers 404 to
-anyone else and refuses cross-site writes; the pages redirect to `/projects`.
+`isHackathonAdmin` (`src/lib/panel/auth.ts`): the site owners (`/panel`'s
+`PANEL_ADMIN_USER_IDS`, else the built-in ids) plus the hackathon admins
+(`HACKATHON_ADMIN_USER_IDS`, else `DEFAULT_HACKATHON_ADMIN_IDS` in
+`src/lib/auth/policy.ts`). A hackathon admin who isn't an owner gets
+`/hackathon-admin` only: no admin panel, no signing in as other users. They
+can still do everything a hackathon needs, including Botflow-key lineup
+entries with budgets and picking simulator hosts. Every
+`/api/hackathon-admin` route answers 404 to anyone else (and to anyone
+signed in as someone else) and refuses cross-site writes; the pages
+redirect to `/projects`.
 
 ## Life of a hackathon
 

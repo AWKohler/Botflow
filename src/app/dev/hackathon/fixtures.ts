@@ -312,6 +312,7 @@ export function demoDetail(state: DemoState, origin: string, now = Date.now()): 
       { id: 'grok-4.7', displayName: 'Grok 4.7', provider: 'xai', apiModelId: 'grok-4.7', contextTokens: 500_000, supportsImages: true, priceInput: 2, priceCachedInput: 0.5, priceOutput: 6, keyConfigured: true },
     ],
     origin,
+    viewerIsOwner: true,
     simHosts: demoSimHosts,
   };
 }

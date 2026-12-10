@@ -24,6 +24,7 @@ export function SimHostsPanel({
   hosts,
   picked,
   swiftAllowed,
+  linkToHosts,
   save,
   onError,
 }: {
@@ -32,6 +33,8 @@ export function SimHostsPanel({
   picked: string[];
   /** Contestants can start Swift projects at all. */
   swiftAllowed: boolean;
+  /** The viewer can open the Simulators tab (site owners only). */
+  linkToHosts: boolean;
   save: (simHosts: string[], acknowledgeUnsecured: boolean) => Promise<void>;
   onError: (message: string) => void;
 }) {
@@ -91,9 +94,13 @@ export function SimHostsPanel({
       <div className="space-y-4">
         <p className="text-[13px] leading-relaxed text-muted">
           <span className={custom ? undefined : 'font-medium text-fg'}>None picked:</span> the usual hosts, as set on the{' '}
-          <a href="/panel/simulators" className="text-fg underline underline-offset-2 hover:text-accent">
-            Simulators tab
-          </a>
+          {linkToHosts ? (
+            <a href="/panel/simulators" className="text-fg underline underline-offset-2 hover:text-accent">
+              Simulators tab
+            </a>
+          ) : (
+            'admin panel’s Simulators tab'
+          )}
           . Hosts kept to beta users only serve contestants with beta access.
           <br />
           <span className={custom ? 'font-medium text-fg' : undefined}>Picked:</span> only those, even hosts kept to beta users or switched off
@@ -104,11 +111,18 @@ export function SimHostsPanel({
 
         {hosts.length === 0 ? (
           <Notice>
-            No simulator hosts are registered. Add them on the{' '}
-            <a href="/panel/simulators" className="underline underline-offset-2">
-              Simulators tab
-            </a>
-            .
+            No simulator hosts are registered.{' '}
+            {linkToHosts ? (
+              <>
+                Add them on the{' '}
+                <a href="/panel/simulators" className="underline underline-offset-2">
+                  Simulators tab
+                </a>
+                .
+              </>
+            ) : (
+              'A site owner adds them in the admin panel.'
+            )}
           </Notice>
         ) : (
           <ul className="divide-y divide-border rounded-lg border border-border">
